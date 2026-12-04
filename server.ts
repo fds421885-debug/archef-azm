@@ -381,7 +381,7 @@ function seedInitialWorkspace(): WorkspaceState {
   }
 
   saveState(state);
-  return applyBatch2Migration(state);
+  return applyBatch3Migration(applyBatch2Migration(state));
 }
 
 function applyBatch2Migration(state: WorkspaceState): WorkspaceState {
@@ -389,7 +389,7 @@ function applyBatch2Migration(state: WorkspaceState): WorkspaceState {
     state.appliedBatches = [];
   }
   if (state.appliedBatches.includes('batch-2')) {
-    return state;
+    return applyBatch3Migration(state);
   }
 
   const assetsDir = path.resolve(__dirname, 'public/assets/aistudio');
@@ -615,6 +615,179 @@ function applyBatch2Migration(state: WorkspaceState): WorkspaceState {
   }
   state.appliedBatches.push('batch-2');
   saveState(state);
+  return applyBatch3Migration(state);
+}
+
+function applyBatch3Migration(state: WorkspaceState): WorkspaceState {
+  if (!Array.isArray(state.appliedBatches)) {
+    state.appliedBatches = [];
+  }
+  if (state.appliedBatches.includes('batch-3')) {
+    return state;
+  }
+
+  const assetsDir = path.resolve(__dirname, 'public/assets/aistudio');
+  const opsFolder = 'الإدارة والحوكمة والتشغيل';
+  const quranFolder = 'المنهج القرءاني';
+
+  if (!state.folders.includes(quranFolder)) {
+    state.folders.push(quranFolder);
+  }
+  if (!state.folders.includes(opsFolder)) {
+    state.folders.push(opsFolder);
+  }
+
+  fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
+  fs.mkdirSync(BLOBS_DIR, { recursive: true });
+
+  const now = new Date().toISOString();
+  const batchId = 'batch-3';
+  const batch3Report: BatchReportItem[] = [];
+
+  interface Batch3FileSpec {
+    id: string;
+    diskName: string;
+    originalName: string;
+    finalName: string;
+    folderName: string;
+    summary: string;
+    classificationReason: string;
+  }
+
+  const newFiles: Batch3FileSpec[] = [
+    {
+      id: 'file-batch3-1',
+      diskName: '____a50ad95f.pdf',
+      originalName: '___.pdf',
+      finalName: 'وثيقة الحوكمة التنفيذية والمجلس التنفيذي - برنامج ناشئ.pdf',
+      folderName: opsFolder,
+      summary:
+        'وثيقة حوكمة تنفيذية من 12 صفحة لبرنامج «ناشئ» بعنوان «المجلس التنفيذي والحوكمة المؤسسية — نموذج مرحلي خلال الاحتضان يمهّد للاستقلال»: تعرض السياق والرهان المؤسسي، فلسفة الحوكمة، الهيكل المؤسسي (منظمة ناشئ ← المجلس التنفيذي المرحلي ← الرئيس التنفيذي المتفرغ ← الوحدات التخصصية)، المقاعد السبعة للمكونات الستة، حدود الأدوار وفصل الرقابة عن التنفيذ، مصفوفة القرار والتفويض (محجوز/مفوض/متخصص/طارئ)، نظام اللجان الدائمة والمؤقتة، مصفوفة RACI، إيقاع المتابعة والتقارير، إدارة المخاطر والضوابط، ومسار التحول المؤسسي إلى كيان مستقل.',
+      classificationReason:
+        'وثيقة حوكمة مؤسسية ولجان وصلاحيات تفويض لا تندرج ضمن أي من مجلدات المناهج التسعة الحالية، لذا أُنشئ لها مجلد جديد باسم «الإدارة والحوكمة والتشغيل» وسُمّيت باسم يعكس محتواها بعد مراجعة جميع صفحاتها.',
+    },
+    {
+      id: 'file-batch3-2',
+      diskName: '_____833a86d4.pdf',
+      originalName: '____.pdf',
+      finalName: 'نموذج رأس المال البشري والقوى العاملة (سلم الدرجات والتشغيل) - برنامج ناشئ.pdf',
+      folderName: opsFolder,
+      summary:
+        'عرض تشغيلي وموارد بشرية من 12 صفحة لبرنامج «ناشئ» بعنوان «رأس المال البشري والقوى العاملة — نموذج تشغيلي لتوسع منضبط عبر خمس مدارس»: يحدد طاقة 500 طالب عبر 42 دوراً أساسياً (7 مركزية، 10 تنسيق مواقع، 25 معلماً) بتكلفة مكافآت أساسية 70,000 ر.س شهرياً (840,000 ر.س سنوياً)، الهيكل التشغيلي بين المركز والمدارس، تقييم الوظائف بالنقاط المرجحة (G1–G7)، سلم المكافآت، المحاور الستة لاستراتيجية الموارد البشرية، مسارات الجدارات والترقي، مراحل التدريب الخمس قبل التكليف، ميزان تقييم الأداء (60% نتائج، 25% جدارات، 15% التزام)، خطة التعاقب، وخارطة التفعيل خلال 90 يوماً.',
+      classificationReason:
+        'ملف تخطيط قوى عاملة وهيكل تشغيلي وسلم درجات وأجور وموارد بشرية خارج نطاق مجلدات المناهج التعليمية، لذا صُنّف في المجلد الجديد «الإدارة والحوكمة والتشغيل» وسُمّي باسم واضح بعد مراجعته بالكامل.',
+    },
+    {
+      id: 'file-batch3-3',
+      diskName: '___d33a9d07.pdf',
+      originalName: '__.pdf',
+      finalName: 'خطة الإطلاق التنفيذية لأسبوع التسجيل والتسكين - برنامج ناشئ.pdf',
+      folderName: opsFolder,
+      summary:
+        'خطة إطلاق وتشغيل ميداني من 9 صفحات لبرنامج «ناشئ» في خمس مدارس بشرق وشمال الرياض (بطاقة 500 طالب) خلال الأسبوع الأول للتسجيل والتسكين: تغطي الهدف التنفيذي، مركز قيادة الإطلاق وإيقاع المتابعة، خارطة الأيام السبعة (الاستقبال والتسجيل، التشخيص والتسكين وفق معايير ناشئ تأسيسي/نامٍ/تميز، المعالجة واعتماد الجاهزية)، بوابة جاهزية كل مدرسة، حزمة المعلم في الشهر الأول، تفعيل الأسرة، خطة المخاطر، لوحة مؤشرات الإطلاق، قرار نهاية الأسبوع الأول، والمرجعية التشغيلية.',
+      classificationReason:
+        'خطة إطلاق تنفيذية وتسكين ميداني وإدارة مخاطر تشغيلية لخمس مدارس، مما يجعلها تابعة للمجلد الجديد «الإدارة والحوكمة والتشغيل»، وقد سُمّيت بدقة بعد مراجعة بنودها العشرة.',
+    },
+    {
+      id: 'file-batch3-4',
+      diskName: '_______1_83d5bbfc.pdf',
+      originalName: '_______1.pdf',
+      finalName: 'كتاب فتوحات الرحمن في تيسير تجويد القرآن (الجزء الأول).pdf',
+      folderName: quranFolder,
+      summary:
+        'كتاب تعليمي ملون من 48 صفحة من «سلسلة الفتح الرباني: فتوحات الرحمن في تيسير تجويد القرآن — الجزء الأول» (جمع وترتيب عرب القرآن، نشر مكتبة الفتح): يشرح بأسلوب مبسط مع تدريبات تطبيقية وشواهد من تحفة الأطفال أحكام الميم والنون المشددتين (ص 4–5)، أحكام الميم الساكنة الثلاثة: الإخفاء الشفوي وإدغام المثلين والإظهار الشفوي (ص 6–16)، وأحكام النون الساكنة والتنوين الأربعة: الإظهار الحلقي والإدغام بغنة وبغير غنة والإقلاب والإخفاء الحقيقي مع علامات الضبط والتدريبات القرآنية الشاملة حتى الصفحة 48.',
+      classificationReason:
+        'كتاب متخصص بالكامل في تيسير أحكام تجويد القرآن الكريم وتطبيقاته للأطفال، لذا أُدرج في المجلد القائم «المنهج القرءاني» وسُمّي بعنوانه الأصلي الكامل ورقم الجزء بعد مراجعة صفحاته الـ 48.',
+    },
+  ];
+
+  for (const spec of newFiles) {
+    const srcPath = path.join(assetsDir, spec.diskName);
+    if (!fs.existsSync(srcPath)) continue;
+
+    const buf = fs.readFileSync(srcPath);
+    const sha256 = computeSha256(buf);
+    fs.writeFileSync(getBlobPath(sha256), buf);
+
+    const existing = state.files.find((f) => f.sha256 === sha256 || f.id === spec.id);
+    if (!existing) {
+      const record: OrganizedFileRecord = {
+        id: spec.id,
+        originalName: spec.originalName,
+        finalName: deduplicateTargetFileName(spec.finalName, spec.folderName, state.files),
+        folderName: spec.folderName,
+        sizeBytes: buf.length,
+        mimeType: 'application/pdf',
+        sha256,
+        namingStatus: 'renamed_after_review',
+        summary: spec.summary,
+        classificationReason: spec.classificationReason,
+        addedAt: now,
+        batchId,
+      };
+      state.files.push(record);
+      batch3Report.push({
+        originalName: record.originalName,
+        status: 'renamed_after_review',
+        finalName: record.finalName,
+        folderName: record.folderName,
+        matchedDuplicateName: null,
+        summary: record.summary,
+        reason: record.classificationReason,
+        fileId: record.id,
+        sizeBytes: record.sizeBytes,
+      });
+    }
+  }
+
+  // Check _-_004_5a26a06f.pdf (" - 004.pdf") -> identical 18-page copy of file-init-2 (Jeel Al-Quran)
+  const jeel18Hash = 'f31fa244e3b41067e85e8ec4ded2ab75361f064cf73c28bf1338e0adf41e3339';
+  const jeel18Match =
+    state.files.find((f) => f.id === 'file-init-2' || f.sha256 === jeel18Hash) ||
+    state.files.find((f) => f.finalName.includes('جيل القرآن'));
+
+  const dup004Disk = path.join(assetsDir, '_-_004_5a26a06f.pdf');
+  if (fs.existsSync(dup004Disk) && jeel18Match) {
+    const buf = fs.readFileSync(dup004Disk);
+    const sha256 = computeSha256(buf);
+    const duplicateType: 'exact_hash' | 'content_duplicate' =
+      sha256 === jeel18Match.sha256 ? 'exact_hash' : 'content_duplicate';
+    const reason = `نسخة مكررة من 18 صفحة لبرنامج «جيل القرآن» تطابق تماماً في جميع شرائحها ومحتواها العرض الموجود مسبقاً («${jeel18Match.finalName}») في مجلد «${jeel18Match.folderName}» دون أي إضافات جديدة، لذا تم حذفها تلقائياً منعاً للتكرار.`;
+
+    if (!state.deletedDuplicates.some((d) => d.sha256 === sha256)) {
+      state.deletedDuplicates.unshift({
+        id: 'dup-batch3-1',
+        originalName: ' - 004.pdf',
+        sizeBytes: buf.length,
+        sha256,
+        matchedFileId: jeel18Match.id,
+        matchedFileName: jeel18Match.finalName,
+        matchedFolderName: jeel18Match.folderName,
+        duplicateType,
+        reason,
+        detectedAt: now,
+        batchId,
+      });
+    }
+
+    batch3Report.push({
+      originalName: ' - 004.pdf',
+      status: 'deleted_duplicate',
+      finalName: null,
+      folderName: null,
+      matchedDuplicateName: jeel18Match.finalName,
+      summary: 'نسخة مكررة مطابقة في المحتوى لـ 18 صفحة من عرض برنامج جيل القرآن لتعليم القراءة والكتابة بالقرآن.',
+      reason,
+      fileId: null,
+      sizeBytes: buf.length,
+    });
+  }
+
+  if (batch3Report.length > 0) {
+    state.lastBatchReport = batch3Report;
+  }
+  state.appliedBatches.push('batch-3');
+  saveState(state);
   return state;
 }
 
@@ -632,7 +805,7 @@ function loadState(): WorkspaceState {
     if (!Array.isArray(parsed.deletedDuplicates)) parsed.deletedDuplicates = [];
     if (!Array.isArray(parsed.lastBatchReport)) parsed.lastBatchReport = [];
     if (!Array.isArray(parsed.appliedBatches)) parsed.appliedBatches = ['batch-initial-5'];
-    return applyBatch2Migration(parsed);
+    return applyBatch3Migration(applyBatch2Migration(parsed));
   } catch {
     return seedInitialWorkspace();
   }
