@@ -76,6 +76,7 @@ interface WorkspaceState {
   files: OrganizedFileRecord[];
   deletedDuplicates: DeletedDuplicateRecord[];
   lastBatchReport: BatchReportItem[];
+  appliedBatches?: string[];
 }
 
 interface AIFileAnalysis {
@@ -248,6 +249,7 @@ function seedInitialWorkspace(): WorkspaceState {
     files: [],
     deletedDuplicates: [],
     lastBatchReport: [],
+    appliedBatches: ['batch-initial-5'],
   };
 
   interface SeedSpec {
@@ -379,6 +381,240 @@ function seedInitialWorkspace(): WorkspaceState {
   }
 
   saveState(state);
+  return applyBatch2Migration(state);
+}
+
+function applyBatch2Migration(state: WorkspaceState): WorkspaceState {
+  if (!Array.isArray(state.appliedBatches)) {
+    state.appliedBatches = [];
+  }
+  if (state.appliedBatches.includes('batch-2')) {
+    return state;
+  }
+
+  const assetsDir = path.resolve(__dirname, 'public/assets/aistudio');
+  const quranFolder = 'المنهج القرءاني';
+  if (!state.folders.includes(quranFolder)) {
+    state.folders.push(quranFolder);
+  }
+
+  fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
+  fs.mkdirSync(BLOBS_DIR, { recursive: true });
+
+  const now = new Date().toISOString();
+  const batchId = 'batch-2';
+  const batch2Report: BatchReportItem[] = [];
+
+  // 1) ______15__1446__9af75a7c.pdf -> New 3-page landscape achievement report
+  const thaniyanDisk = path.join(assetsDir, '______15__1446__9af75a7c.pdf');
+  if (fs.existsSync(thaniyanDisk)) {
+    const buf = fs.readFileSync(thaniyanDisk);
+    const sha256 = computeSha256(buf);
+    fs.writeFileSync(getBlobPath(sha256), buf);
+
+    const existing = state.files.find((f) => f.sha256 === sha256);
+    if (!existing) {
+      const record: OrganizedFileRecord = {
+        id: 'file-batch2-1',
+        originalName: '      15  1446 .pdf',
+        finalName: deduplicateTargetFileName(
+          'تقرير إنجازات حلقات براعم الثنيان لتعليم القراءة بالقرآن حتى 1446-1-15هـ.pdf',
+          quranFolder,
+          state.files
+        ),
+        folderName: quranFolder,
+        sizeBytes: buf.length,
+        mimeType: 'application/pdf',
+        sha256,
+        namingStatus: 'renamed_after_review',
+        summary:
+          'تقرير متابعة وإنجاز مجدول من 3 صفحات لحلقات «براعم الثنيان / براعم عزم» في برنامج تعليم القراءة بالقرآن حتى يوم الأحد 1446/1/15هـ، يقارن بين 3 حلقات (الأبطال أ/ توفيق: 12 طالباً، الأذكياء أ/ محمد: 9 طلاب، الفرسان أ/ إبراهيم والمبدعون أ/ حسام: 15 طالباً) عبر 18 بنداً تشمل: الحضور والانقطاع، تحفة الأطفال، نور البيان، التبيان، التهجي، الأذكار، العقيدة، الفقه، الحديث، قصص القرآن وخير القرون، دور ولي الأمر والأنشطة، وجدول درجات حفظ القرآن لـ 33 طالباً بالاسم والسورة.',
+        classificationReason:
+          'تقرير دوري متخصص في تقييم حلقات تعليم القراءة بالقرآن وحفظه وتجويده وبناء نور البيان والتبيان وتحفة الأطفال، لذا أُدرج في مجلد المنهج القرءاني وسُمّي باسم يعكس محتواه وتاريخه بدقة.',
+        addedAt: now,
+        batchId,
+      };
+      state.files.push(record);
+      batch2Report.push({
+        originalName: record.originalName,
+        status: 'renamed_after_review',
+        finalName: record.finalName,
+        folderName: record.folderName,
+        matchedDuplicateName: null,
+        summary: record.summary,
+        reason: record.classificationReason,
+        fileId: record.id,
+        sizeBytes: record.sizeBytes,
+      });
+    }
+  }
+
+  // 2) __-__5899063a.pdf -> Expanded 24-page complete edition of Baraem Azm
+  const baraem24Disk = path.join(assetsDir, '__-__5899063a.pdf');
+  let baraem24Record: OrganizedFileRecord | undefined;
+  if (fs.existsSync(baraem24Disk)) {
+    const buf = fs.readFileSync(baraem24Disk);
+    const sha256 = computeSha256(buf);
+    fs.writeFileSync(getBlobPath(sha256), buf);
+
+    const old22pHash = 'e6eee009742a2aefb0cbf69166e776da79df3551eb66adb0ce6831144c49e727';
+    const old22pIndex = state.files.findIndex(
+      (f) => f.id === 'file-init-3' || f.sha256 === old22pHash
+    );
+    const old22pRecord = old22pIndex !== -1 ? state.files[old22pIndex] : undefined;
+
+    if (old22pIndex !== -1) {
+      state.files.splice(old22pIndex, 1);
+    }
+
+    const existing24 = state.files.find((f) => f.sha256 === sha256);
+    if (!existing24) {
+      const targetName = deduplicateTargetFileName(
+        'ملف برنامج براعم عزم التعليمي لتعليم القراءة والكتابة بالقرآن.pdf',
+        quranFolder,
+        state.files
+      );
+      baraem24Record = {
+        id: 'file-batch2-2',
+        originalName: '  - .pdf',
+        finalName: targetName,
+        folderName: quranFolder,
+        sizeBytes: buf.length,
+        mimeType: 'application/pdf',
+        sha256,
+        namingStatus: 'renamed_after_review',
+        summary:
+          'النسخة الموسّعة الكاملة من 24 صفحة لبرنامج «براعم عزم» بمجمع عزم التعليمي التابع لجمعية مكنون: تحتوي على جميع شرائح النسخة السابقة (22 صفحة) مضافاً إليها صفحتان جديدتان هما: شريحة «طريقة التدريس» التي توضّح الجمع بين التعليم والتربية وفق منهج نور البيان (الصفحة 10)، وشريحة الخطاب الرسمي «إلى محبي القرآن وأهله سلمهم الله» الموثّق بتصريح جمعية مكنون رقم (16/2/43) والخمسة جوامع والمقرأة عن بُعد (الصفحة 17).',
+        classificationReason:
+          'أشمل وأحدث نسخة من ملف برنامج براعم عزم في التعليم القرآني؛ تم اعتمادها في مجلد المنهج القرءاني وحذف النسخة الأقدم الناقصة (22 صفحة) منعاً لتكرار الملفات المتشابهة.',
+        addedAt: now,
+        batchId,
+      };
+      state.files.push(baraem24Record);
+
+      if (old22pRecord) {
+        const supersedeReason = `نسخة أقدم ناقصة صفحتين (22 صفحة) مطابقة لـ 22 صفحة من النسخة الموسعة الجديدة (24 صفحة: «${baraem24Record.finalName}») التي أضافت شريحة «طريقة التدريس» والخطاب الرسمي بتصريح (16/2/43)، لذا حُذفت النسخة الأقدم وأُبقيت النسخة الكاملة.`;
+        for (const dup of state.deletedDuplicates) {
+          if (dup.matchedFileId === old22pRecord.id) {
+            dup.matchedFileId = baraem24Record.id;
+            dup.matchedFileName = baraem24Record.finalName;
+            dup.matchedFolderName = baraem24Record.folderName;
+          }
+        }
+        if (!state.deletedDuplicates.some((d) => d.sha256 === old22pRecord.sha256 && d.id === 'dup-batch2-supersede-22p')) {
+          state.deletedDuplicates.unshift({
+            id: 'dup-batch2-supersede-22p',
+            originalName: old22pRecord.originalName,
+            sizeBytes: old22pRecord.sizeBytes,
+            sha256: old22pRecord.sha256,
+            matchedFileId: baraem24Record.id,
+            matchedFileName: baraem24Record.finalName,
+            matchedFolderName: baraem24Record.folderName,
+            duplicateType: 'content_duplicate',
+            reason: supersedeReason,
+            detectedAt: now,
+            batchId,
+          });
+        }
+      }
+
+      batch2Report.push({
+        originalName: baraem24Record.originalName,
+        status: 'renamed_after_review',
+        finalName: baraem24Record.finalName,
+        folderName: baraem24Record.folderName,
+        matchedDuplicateName: null,
+        summary: baraem24Record.summary,
+        reason: baraem24Record.classificationReason,
+        fileId: baraem24Record.id,
+        sizeBytes: baraem24Record.sizeBytes,
+      });
+    }
+  }
+
+  // Locate existing 18-page Jeel Al-Quran file for duplicate comparison
+  const jeel18Hash = 'f31fa244e3b41067e85e8ec4ded2ab75361f064cf73c28bf1338e0adf41e3339';
+  const jeel18Match =
+    state.files.find((f) => f.id === 'file-init-2' || f.sha256 === jeel18Hash) ||
+    state.files.find((f) => f.finalName.includes('جيل القرآن'));
+
+  // 3) _-____060ed55a.pdf -> Earlier 12-page draft with red handwritten annotations (already merged in 18p)
+  const jeelAnnotatedDisk = path.join(assetsDir, '_-____060ed55a.pdf');
+  if (fs.existsSync(jeelAnnotatedDisk) && jeel18Match) {
+    const buf = fs.readFileSync(jeelAnnotatedDisk);
+    const sha256 = computeSha256(buf);
+    const reason = `مسودة قديمة من 12 صفحة (بتاريخ 2025م - 1447هـ) لبرنامج «جيل القرآن» تحتوي على ملاحظات تحريرية مكتوبة باللون الأحمر (تعديل: التميز، ومواكبة التقدم التقني، والجزرية، وتسمية جيل القرآن، وتصحيح الأعمار 4-6 و6-8 و8-10، وجزء أ، ومكتبة الملك فهد). وبعد مراجعة النسخة الأحدث ذات الـ 18 صفحة الموجودة مسبقاً («${jeel18Match.finalName}») تبيّن أن جميع تلك التعديلات قد نُفّذت بالفعل مع إضافة 6 شرائح جديدة، لذا حُذفت المسودة منعاً للتكرار.`;
+
+    if (!state.deletedDuplicates.some((d) => d.sha256 === sha256)) {
+      state.deletedDuplicates.unshift({
+        id: 'dup-batch2-1',
+        originalName: ' -   .pdf',
+        sizeBytes: buf.length,
+        sha256,
+        matchedFileId: jeel18Match.id,
+        matchedFileName: jeel18Match.finalName,
+        matchedFolderName: jeel18Match.folderName,
+        duplicateType: 'content_duplicate',
+        reason,
+        detectedAt: now,
+        batchId,
+      });
+    }
+
+    batch2Report.push({
+      originalName: ' -   .pdf',
+      status: 'deleted_duplicate',
+      finalName: null,
+      folderName: null,
+      matchedDuplicateName: jeel18Match.finalName,
+      summary: 'مسودة عرض برنامج جيل القرآن (12 صفحة) بملاحظات مراجعة حمراء تم تطبيقها في النسخة الأحدث (18 صفحة).',
+      reason,
+      fileId: null,
+      sizeBytes: buf.length,
+    });
+  }
+
+  // 4) _-_001_39a983b3.pdf -> Earlier 12-page unannotated clean draft (100% covered in 18p)
+  const jeelDraftDisk = path.join(assetsDir, '_-_001_39a983b3.pdf');
+  if (fs.existsSync(jeelDraftDisk) && jeel18Match) {
+    const buf = fs.readFileSync(jeelDraftDisk);
+    const sha256 = computeSha256(buf);
+    const reason = `نسخة مسودة قديمة غير منقّحة من 12 صفحة لبرنامج «جيل القرآن» تطابق نفس العرض المحدّث والأشمل الموجود مسبقاً من 18 صفحة («${jeel18Match.finalName}») في مجلد «${jeel18Match.folderName}» دون أي إضافات جديدة، لذا تم حذفها تلقائياً منعاً للتكرار.`;
+
+    if (!state.deletedDuplicates.some((d) => d.sha256 === sha256)) {
+      state.deletedDuplicates.unshift({
+        id: 'dup-batch2-2',
+        originalName: ' - 001.pdf',
+        sizeBytes: buf.length,
+        sha256,
+        matchedFileId: jeel18Match.id,
+        matchedFileName: jeel18Match.finalName,
+        matchedFolderName: jeel18Match.folderName,
+        duplicateType: 'content_duplicate',
+        reason,
+        detectedAt: now,
+        batchId,
+      });
+    }
+
+    batch2Report.push({
+      originalName: ' - 001.pdf',
+      status: 'deleted_duplicate',
+      finalName: null,
+      folderName: null,
+      matchedDuplicateName: jeel18Match.finalName,
+      summary: 'مسودة قديمة غير منقّحة (12 صفحة) لبرنامج جيل القرآن، مكررة ومشمولة بالكامل في النسخة المحدثة (18 صفحة).',
+      reason,
+      fileId: null,
+      sizeBytes: buf.length,
+    });
+  }
+
+  if (batch2Report.length > 0) {
+    state.lastBatchReport = batch2Report;
+  }
+  state.appliedBatches.push('batch-2');
+  saveState(state);
   return state;
 }
 
@@ -395,7 +631,8 @@ function loadState(): WorkspaceState {
     if (!Array.isArray(parsed.files)) parsed.files = [];
     if (!Array.isArray(parsed.deletedDuplicates)) parsed.deletedDuplicates = [];
     if (!Array.isArray(parsed.lastBatchReport)) parsed.lastBatchReport = [];
-    return parsed;
+    if (!Array.isArray(parsed.appliedBatches)) parsed.appliedBatches = ['batch-initial-5'];
+    return applyBatch2Migration(parsed);
   } catch {
     return seedInitialWorkspace();
   }
