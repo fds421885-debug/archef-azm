@@ -1,0 +1,1111 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express from 'express';
+import fs from 'fs';
+import JSZip from 'jszip';
+import multer from 'multer';
+import os from 'os';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, Type } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+
+const DEFAULT_FOLDERS: string[] = [
+  'الألعاب',
+  'القيم',
+  'المتون',
+  'المنهج الإيماني',
+  'المنهج التربوي',
+  'المنهج التعليمي (قراءة)',
+  'المنهج التعليمي (كتابة)',
+  'المنهج القرءاني',
+  'المنهج القصصي',
+];
+
+const WORKSPACE_DIR = path.join(os.tmpdir(), 'curriculum-organizer-workspace-v1');
+const BLOBS_DIR = path.join(WORKSPACE_DIR, 'blobs');
+const STATE_FILE = path.join(WORKSPACE_DIR, 'state.json');
+
+interface OrganizedFileRecord {
+  id: string;
+  originalName: string;
+  finalName: string;
+  folderName: string;
+  sizeBytes: number;
+  mimeType: string;
+  sha256: string;
+  namingStatus: 'renamed_after_review' | 'kept_original_name';
+  summary: string;
+  classificationReason: string;
+  addedAt: string;
+  batchId: string;
+}
+
+interface DeletedDuplicateRecord {
+  id: string;
+  originalName: string;
+  sizeBytes: number;
+  sha256: string;
+  matchedFileId: string;
+  matchedFileName: string;
+  matchedFolderName: string;
+  duplicateType: 'exact_hash' | 'content_duplicate';
+  reason: string;
+  detectedAt: string;
+  batchId: string;
+}
+
+interface BatchReportItem {
+  originalName: string;
+  status: 'renamed_after_review' | 'kept_original_name' | 'deleted_duplicate';
+  finalName: string | null;
+  folderName: string | null;
+  matchedDuplicateName: string | null;
+  summary: string;
+  reason: string;
+  fileId: string | null;
+  sizeBytes: number;
+}
+
+interface WorkspaceState {
+  folders: string[];
+  files: OrganizedFileRecord[];
+  deletedDuplicates: DeletedDuplicateRecord[];
+  lastBatchReport: BatchReportItem[];
+}
+
+interface AIFileAnalysis {
+  suggestedArabicName: string;
+  targetFolderName: string;
+  shouldCreateNewFolder: boolean;
+  newFolderName: string;
+  summary: string;
+  classificationReason: string;
+  duplicateOfExistingFileId: string | null;
+  duplicateReason: string;
+}
+
+function getGenAIClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function computeSha256(buffer: Buffer): string {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+function sanitizeFileName(name: string): string {
+  return name
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitExtension(fileName: string): { stem: string; ext: string } {
+  const trimmed = fileName.trim();
+  const lastDot = trimmed.lastIndexOf('.');
+  if (lastDot === -1) {
+    return { stem: trimmed, ext: '' };
+  }
+  if (lastDot === 0) {
+    return { stem: '', ext: trimmed.slice(1).toLowerCase() };
+  }
+  return {
+    stem: trimmed.slice(0, lastDot),
+    ext: trimmed.slice(lastDot + 1).toLowerCase(),
+  };
+}
+
+function ensureExtension(suggestedName: string, extension: string): string {
+  const cleaned = sanitizeFileName(suggestedName);
+  if (!extension) {
+    return cleaned || 'ملف_منظم';
+  }
+  const cleanExt = extension.replace(/^\./, '').toLowerCase();
+  if (!cleanExt) {
+    return cleaned || 'ملف_منظم';
+  }
+  if (cleaned.toLowerCase().endsWith(`.${cleanExt}`)) {
+    return cleaned;
+  }
+  return `${cleaned || 'ملف_منظم'}.${cleanExt}`;
+}
+
+function isMeaninglessFileName(fileName: string): boolean {
+  const { stem } = splitExtension(fileName);
+  const trimmed = stem.trim();
+  if (!trimmed) {
+    return true;
+  }
+
+  // Strip copy/index indicators like (1), [2], copy, نسخة
+  const withoutCopyMarkers = trimmed
+    .replace(/\(\s*\d+\s*\)/g, '')
+    .replace(/\[\s*\d+\s*\]/g, '')
+    .replace(/\b(copy|new|untitled|document|doc|file|scan|img|image|photo|pic|screenshot|whatsapp|telegram|pdf|draft|final|test|v\d+)\b/gi, '')
+    .replace(/(بدون اسم|نسخة|ملف جديد|ملف|صورة|مستند|لقطة شاشة)/g, '')
+    .replace(/[\s_\-.~=+*&^%$#@!?,،؛:()\[\]{}0-9٠-٩]+/g, '')
+    .trim();
+
+  // If fewer than 3 meaningful letters remain, consider it unnamed / numeric / symbolic
+  return withoutCopyMarkers.length < 3;
+}
+
+function decodeOriginalFilename(multerName: string, explicitName?: string): string {
+  if (explicitName && explicitName.trim().length > 0) {
+    return explicitName.trim();
+  }
+  if (!multerName) {
+    return 'ملف_بدون_اسم';
+  }
+  // If already contains non-Latin1 Unicode (like Arabic), return as-is
+  for (let i = 0; i < multerName.length; i++) {
+    if (multerName.charCodeAt(i) > 255) {
+      return multerName;
+    }
+  }
+  try {
+    const decoded = Buffer.from(multerName, 'latin1').toString('utf8');
+    if (decoded && !decoded.includes('\uFFFD')) {
+      return decoded;
+    }
+  } catch {
+    // Fallback to raw name
+  }
+  return multerName;
+}
+
+function deduplicateTargetFileName(
+  desiredName: string,
+  folderName: string,
+  existingFiles: OrganizedFileRecord[],
+  excludeId?: string
+): string {
+  const siblings = new Set(
+    existingFiles
+      .filter((f) => f.folderName === folderName && f.id !== excludeId)
+      .map((f) => f.finalName.toLowerCase())
+  );
+
+  if (!siblings.has(desiredName.toLowerCase())) {
+    return desiredName;
+  }
+
+  const { stem, ext } = splitExtension(desiredName);
+  let counter = 2;
+  while (counter < 1000) {
+    const candidate = ext ? `${stem} (${counter}).${ext}` : `${stem} (${counter})`;
+    if (!siblings.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+    counter += 1;
+  }
+  return desiredName;
+}
+
+function makeContentDisposition(filename: string, disposition: 'attachment' | 'inline' = 'attachment'): string {
+  const safeAscii = filename.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_') || 'download';
+  const encodedUtf8 = encodeURIComponent(filename).replace(/['()*]/g, (c) =>
+    `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `${disposition}; filename="${safeAscii}"; filename*=UTF-8''${encodedUtf8}`;
+}
+
+function saveState(state: WorkspaceState): void {
+  fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
+  fs.mkdirSync(BLOBS_DIR, { recursive: true });
+  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
+}
+
+function getBlobPath(sha256: string): string {
+  return path.join(BLOBS_DIR, sha256);
+}
+
+function seedInitialWorkspace(): WorkspaceState {
+  fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
+  fs.mkdirSync(BLOBS_DIR, { recursive: true });
+
+  const assetsDir = path.resolve(__dirname, 'public/assets/aistudio');
+  const now = new Date().toISOString();
+  const initialBatchId = 'batch-initial-5';
+
+  const state: WorkspaceState = {
+    folders: [...DEFAULT_FOLDERS],
+    files: [],
+    deletedDuplicates: [],
+    lastBatchReport: [],
+  };
+
+  interface SeedSpec {
+    diskName: string;
+    originalName: string;
+    finalName: string;
+    folderName: string;
+    summary: string;
+    classificationReason: string;
+  }
+
+  const uniqueSeeds: SeedSpec[] = [
+    {
+      diskName: '.pdf_92a1f8c2',
+      originalName: '.pdf',
+      finalName: 'اختبار القبول والتسجيل (لغتي والرياضيات والفاتحة).pdf',
+      folderName: 'المنهج التعليمي (قراءة)',
+      summary:
+        'اختبار قبول وتسجيل من 3 صفحات يتضمن: أولاً لغتي (قراءة ونسخ الحروف الهجائية - 10 درجات)، ثانياً الرياضيات (قراءة الأرقام 1–10 والتعرف على الأشكال الهندسية - 10 درجات)، ثالثاً الإدراك وتمييز الألوان (5 درجات)، رابعاً أسئلة ذكاء (3 درجات)، خامساً قراءة سورة الفاتحة لمعرفة مخارج الحروف (درجتان).',
+      classificationReason:
+        'يبدأ الاختبار بقياس قراءة الحروف ونسخها وقراءة الأرقام وتلاوة سورة الفاتحة كأداة تقييم تأسيسية لدخول البرنامج التعليمي (ويمكنك نقله أو إنشاء مجلد خاص مثل «القبول والتقييم» بضغطة واحدة إذا رغبت).',
+    },
+    {
+      diskName: '__-___f31fa244.pdf',
+      originalName: '_ -  .pdf',
+      finalName: 'عرض برنامج جيل القرآن لتعليم القراءة والكتابة بالقرآن.pdf',
+      folderName: 'المنهج القرءاني',
+      summary:
+        'عرض تعريفي متكامل من 18 صفحة لبرنامج «جيل القرآن» (الرياض): التحديات والفرص والحل، الرؤية والرسالة، الأهداف، التوافق مع رؤية 2030، المراحل التعليمية الثلاث على مدى 6 سنوات (الروضة، الابتدائي المبكر، الابتدائي المتقدم) باستخدام التبيان ونور البيان والتجويد وتحفة الأطفال وقواعد البيان ومتن ما لا يسع الطفل المسلم جهله، والهيكل التنظيمي والشركاء والإنجازات.',
+      classificationReason:
+        'برنامج قرآني متكامل مخرجه النهائي ختم القرآن إتقاناً وتجويداً قبل سن العاشرة مع التأسيس اللغوي والتربوي.',
+    },
+    {
+      diskName: '-____1__e6eee009.pdf',
+      originalName: '-   (1).pdf',
+      finalName: 'ملف برنامج براعم عزم التعليمي لتعليم القراءة والكتابة بالقرآن.pdf',
+      folderName: 'المنهج القرءاني',
+      summary:
+        'ملف تعريفي ومالي من 22 صفحة لبرنامج «براعم عزم» بمجمع عزم التعليمي التابع لجمعية مكنون: المقدمة، الرؤية والرسالة والأهداف الثمانية، مهارات التهجي والتجويد والإعراب والاستدلال بالمتون العلمية والتأسيس السلوكي، المستويات الأربعة، الإنجازات، المدة الزمنية، التكلفة الإجمالية (74,000 ريال ومسيّر المكافآت والمصاريف)، مخرجات المجمع، والأوسمة والجوائز.',
+      classificationReason:
+        'برنامج تعليمي قرآني متكامل في التهجي والتجويد والإعراب وختم القرآن الكريم تابع لمجمع عزم التعليمي وجمعية مكنون.',
+    },
+    {
+      diskName: '_1__1a88e7ee.pdf',
+      originalName: '(1).pdf',
+      finalName: 'المنظومة القيمية الأساسية للطفل - جمعية مكارم الأخلاق.pdf',
+      folderName: 'القيم',
+      summary:
+        'دراسة علمية وتطبيقية شاملة من 96 صفحة صادرة عن جمعية مكارم الأخلاق (الإصدار الأول 2020) في أربعة أقسام: المدخل إلى القيم وتصنيفها ونموذج منظومة قيم الطفولة، الحاجات الإنسانية ومراحل النمو النفسي والأخلاقي، 8 نماذج وتجارب عالمية وعربية لغرس القيم، ورصد 50 قيمة وإضافة 4 قيم روحية مع اختيار القيم الأساسية والفرعية ووصفها لمراحل الطفولة المبكرة (2–5) والمتوسطة (6–9) والمتأخرة (10–12).',
+      classificationReason:
+        'مرجع تأسيسي متخصص بالكامل في بناء منظومة القيم التربوية والأخلاقية للطفل وترشيحها وتصنيفها حسب المراحل العمرية.',
+    },
+  ];
+
+  const hashToRecord = new Map<string, OrganizedFileRecord>();
+
+  for (let i = 0; i < uniqueSeeds.length; i++) {
+    const seed = uniqueSeeds[i];
+    const srcPath = path.join(assetsDir, seed.diskName);
+    if (!fs.existsSync(srcPath)) continue;
+
+    const buffer = fs.readFileSync(srcPath);
+    const sha256 = computeSha256(buffer);
+    fs.writeFileSync(getBlobPath(sha256), buffer);
+
+    const record: OrganizedFileRecord = {
+      id: `file-init-${i + 1}`,
+      originalName: seed.originalName,
+      finalName: seed.finalName,
+      folderName: seed.folderName,
+      sizeBytes: buffer.length,
+      mimeType: 'application/pdf',
+      sha256,
+      namingStatus: 'renamed_after_review',
+      summary: seed.summary,
+      classificationReason: seed.classificationReason,
+      addedAt: now,
+      batchId: initialBatchId,
+    };
+
+    state.files.push(record);
+    hashToRecord.set(sha256, record);
+    state.lastBatchReport.push({
+      originalName: seed.originalName,
+      status: 'renamed_after_review',
+      finalName: record.finalName,
+      folderName: record.folderName,
+      matchedDuplicateName: null,
+      summary: record.summary,
+      reason: record.classificationReason,
+      fileId: record.id,
+      sizeBytes: record.sizeBytes,
+    });
+  }
+
+  // Check the 5th file (-___e6eee009.pdf) -> exact duplicate of -____1__e6eee009.pdf
+  const dupPath = path.join(assetsDir, '-___e6eee009.pdf');
+  if (fs.existsSync(dupPath)) {
+    const dupBuf = fs.readFileSync(dupPath);
+    const dupHash = computeSha256(dupBuf);
+    const matched = hashToRecord.get(dupHash);
+    if (matched) {
+      const reason = `ملف متطابق تماماً في البصمة الرقمية (SHA-256) وعدد الصفحات (22 صفحة) والمحتوى مع الملف «${matched.originalName}» الذي تمت تسميته وحفظه باسم «${matched.finalName}» داخل مجلد «${matched.folderName}»، لذا تم حذفه منعاً للتكرار.`;
+      state.deletedDuplicates.push({
+        id: 'dup-init-1',
+        originalName: '-  .pdf',
+        sizeBytes: dupBuf.length,
+        sha256: dupHash,
+        matchedFileId: matched.id,
+        matchedFileName: matched.finalName,
+        matchedFolderName: matched.folderName,
+        duplicateType: 'exact_hash',
+        reason,
+        detectedAt: now,
+        batchId: initialBatchId,
+      });
+      state.lastBatchReport.push({
+        originalName: '-  .pdf',
+        status: 'deleted_duplicate',
+        finalName: null,
+        folderName: null,
+        matchedDuplicateName: matched.finalName,
+        summary: 'نسخة مكررة مطابقة بنسبة 100% لملف برنامج براعم عزم التعليمي.',
+        reason,
+        fileId: null,
+        sizeBytes: dupBuf.length,
+      });
+    }
+  }
+
+  saveState(state);
+  return state;
+}
+
+function loadState(): WorkspaceState {
+  if (!fs.existsSync(STATE_FILE)) {
+    return seedInitialWorkspace();
+  }
+  try {
+    const raw = fs.readFileSync(STATE_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as WorkspaceState;
+    if (!Array.isArray(parsed.folders) || parsed.folders.length === 0) {
+      parsed.folders = [...DEFAULT_FOLDERS];
+    }
+    if (!Array.isArray(parsed.files)) parsed.files = [];
+    if (!Array.isArray(parsed.deletedDuplicates)) parsed.deletedDuplicates = [];
+    if (!Array.isArray(parsed.lastBatchReport)) parsed.lastBatchReport = [];
+    return parsed;
+  } catch {
+    return seedInitialWorkspace();
+  }
+}
+
+async function extractOfficeXmlText(buffer: Buffer): Promise<string | null> {
+  try {
+    const zip = await JSZip.loadAsync(buffer);
+    const xmlTargets = Object.keys(zip.files)
+      .filter(
+        (name) =>
+          !zip.files[name].dir &&
+          (name === 'word/document.xml' ||
+            name.startsWith('ppt/slides/slide') ||
+            name === 'xl/sharedStrings.xml' ||
+            name.endsWith('.txt') ||
+            name.endsWith('.xml'))
+      )
+      .sort()
+      .slice(0, 40);
+
+    if (xmlTargets.length === 0) return null;
+
+    const chunks: string[] = [];
+    for (const target of xmlTargets) {
+      const content = await zip.files[target].async('string');
+      const stripped = content
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (stripped) {
+        chunks.push(stripped);
+      }
+    }
+    const combined = chunks.join('\n').trim();
+    return combined.length > 0 ? combined.slice(0, 120000) : null;
+  } catch {
+    return null;
+  }
+}
+
+function inferMimeType(fileName: string, providedMime: string): string {
+  const { ext } = splitExtension(fileName);
+  if (ext === 'pdf') return 'application/pdf';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'txt') return 'text/plain';
+  if (ext === 'md') return 'text/markdown';
+  if (ext === 'csv') return 'text/csv';
+  if (ext === 'json') return 'application/json';
+  if (ext === 'html' || ext === 'htm') return 'text/html';
+  return providedMime || 'application/octet-stream';
+}
+
+function isTextReadableMime(mime: string, ext: string): boolean {
+  return (
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    mime === 'application/xml' ||
+    ['txt', 'md', 'csv', 'json', 'html', 'htm', 'xml', 'yaml', 'yml'].includes(ext)
+  );
+}
+
+function isGeminiMultimodalSupported(mime: string): boolean {
+  return (
+    mime === 'application/pdf' ||
+    mime.startsWith('image/') ||
+    mime.startsWith('audio/') ||
+    mime.startsWith('video/')
+  );
+}
+
+async function analyzeSingleFileWithGemini(
+  ai: GoogleGenAI,
+  params: {
+    originalName: string;
+    mimeType: string;
+    ext: string;
+    buffer: Buffer;
+    meaninglessName: boolean;
+    folders: string[];
+    existingFiles: OrganizedFileRecord[];
+  }
+): Promise<AIFileAnalysis> {
+  const { originalName, mimeType, ext, buffer, meaninglessName, folders, existingFiles } = params;
+
+  const parts: Array<
+    | { text: string }
+    | { inlineData: { mimeType: string; data: string } }
+    | { fileData: { fileUri: string; mimeType: string } }
+  > = [];
+
+  let uploadedGeminiFileName: string | null = null;
+  let tempFilePath: string | null = null;
+
+  try {
+    const existingCatalog = existingFiles.map((f) => ({
+      id: f.id,
+      name: f.finalName,
+      folder: f.folderName,
+      summary: f.summary,
+    }));
+
+    const promptText = [
+      'أنت أمين مكتبة ومستشار مناهج تعليمية وتربوية متخصص.',
+      'راجع كامل محتوى هذا الملف بدقة متناهية (لا تتجاهل أي جزء منه) ثم نفّذ التالي:',
+      `1. الاسم الحالي للملف المرفوع: ${JSON.stringify(originalName)}`,
+      `2. هل الاسم الحالي غير دال (أرقام/رموز/بدون اسم)؟ ${meaninglessName ? 'نعم، يجب اقتراح اسم عربي دقيق وشامل يعبر عن محتوى الملف الكامل.' : 'لا، اسمه الحالي واضح ومفهوم لذا أبقِ على نفس الاسم كما هو مع مراجعة المحتوى للتصنيف.'}`,
+      `3. المجلدات الحالية المتاحة: ${JSON.stringify(folders)}`,
+      '4. اختر المجلد الأنسب من المجلدات الحالية فقط متى ما كان مناسباً. إذا لم يناسب أي مجلد من القائمة الحالية مطلقاً، يمكنك اقتراح مجلد جديد عبر shouldCreateNewFolder=true.',
+      `5. تحقق من التكرار والمشابهة التامة في المحتوى: قارن محتوى هذا الملف مع قائمة الملفات الموجودة بالفعل أدناه. إذا كان هذا الملف هو نفس المستند أو نسخة مكررة مطابقة في المحتوى لملف موجود (حتى لو اختلف التنسيق أو العنوان)، ضع معرف الملف المطابق في duplicateOfExistingFileId واشرح السبب في duplicateReason، وإلا اجعل duplicateOfExistingFileId يساوي null.`,
+      `الملفات الموجودة حالياً في الأرشيف:\n${JSON.stringify(existingCatalog, null, 2)}`,
+    ].join('\n');
+
+    parts.push({ text: promptText });
+
+    if (isTextReadableMime(mimeType, ext)) {
+      const textContent = buffer.toString('utf8').slice(0, 120000);
+      parts.push({ text: `محتوى الملف النصي الكامل:\n${textContent}` });
+    } else if (['docx', 'pptx', 'xlsx'].includes(ext)) {
+      const extractedText = await extractOfficeXmlText(buffer);
+      if (extractedText) {
+        parts.push({ text: `النص المستخرج من مستند Office (${ext}):\n${extractedText}` });
+      } else {
+        parts.push({ text: `تعذر استخراج نص صريح من ملف ${ext}. اعتمد على البيانات المتاحة.` });
+      }
+    } else if (isGeminiMultimodalSupported(mimeType)) {
+      if (buffer.length <= 4 * 1024 * 1024) {
+        parts.push({
+          inlineData: {
+            mimeType,
+            data: buffer.toString('base64'),
+          },
+        });
+      } else {
+        // Large PDF/media (>4MB): upload via Gemini Files API for full multi-page review
+        const safeExt = ext ? `.${ext}` : '.bin';
+        tempFilePath = path.join(
+          os.tmpdir(),
+          `gemini-upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${safeExt}`
+        );
+        fs.writeFileSync(tempFilePath, buffer);
+        const uploaded = await ai.files.upload({
+          file: tempFilePath,
+          config: {
+            mimeType,
+            displayName: sanitizeFileName(originalName) || 'uploaded-document',
+          },
+        });
+        uploadedGeminiFileName = uploaded.name ?? null;
+
+        let fileUri = uploaded.uri;
+        let state = uploaded.state;
+        let attempts = 0;
+        while (state === 'PROCESSING' && uploadedGeminiFileName && attempts < 15) {
+          await new Promise((r) => setTimeout(r, 1500));
+          const checked = await ai.files.get({ name: uploadedGeminiFileName });
+          state = checked.state;
+          fileUri = checked.uri;
+          attempts += 1;
+        }
+
+        if (fileUri) {
+          parts.push({
+            fileData: {
+              fileUri,
+              mimeType,
+            },
+          });
+        }
+      }
+    } else {
+      parts.push({
+        text: `تنبيه: نوع الملف (${mimeType}) غير قابل للقراءة المباشرة، صنفه استناداً إلى اسمه وحجمه (${buffer.length} بايت).`,
+      });
+    }
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: { parts },
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            suggestedArabicName: {
+              type: Type.STRING,
+              description: 'Clean descriptive Arabic filename (without inventing fake details) with the original file extension.',
+            },
+            targetFolderName: {
+              type: Type.STRING,
+              description: 'Exact name of the best matching folder from the provided folders list, or the new folder name if shouldCreateNewFolder is true.',
+            },
+            shouldCreateNewFolder: {
+              type: Type.BOOLEAN,
+              description: 'True only if none of the existing folders fits this document.',
+            },
+            newFolderName: {
+              type: Type.STRING,
+              description: 'Name of the new folder if shouldCreateNewFolder is true, else empty string.',
+            },
+            summary: {
+              type: Type.STRING,
+              description: 'Accurate Arabic summary describing the full contents reviewed across the entire document.',
+            },
+            classificationReason: {
+              type: Type.STRING,
+              description: 'Brief Arabic explanation of why this folder and name were chosen.',
+            },
+            duplicateOfExistingFileId: {
+              type: Type.STRING,
+              nullable: true,
+              description: 'Existing file ID if this file has essentially identical content to an already organized file; otherwise null.',
+            },
+            duplicateReason: {
+              type: Type.STRING,
+              description: 'Arabic explanation of the duplicate match if duplicateOfExistingFileId is not null, else empty string.',
+            },
+          },
+          required: [
+            'suggestedArabicName',
+            'targetFolderName',
+            'shouldCreateNewFolder',
+            'newFolderName',
+            'summary',
+            'classificationReason',
+            'duplicateReason',
+          ],
+        },
+      },
+    });
+
+    const parsed = JSON.parse((response.text ?? '{}').trim()) as Partial<AIFileAnalysis>;
+    return {
+      suggestedArabicName: parsed.suggestedArabicName || originalName,
+      targetFolderName: parsed.targetFolderName || folders[0] || 'المنهج التربوي',
+      shouldCreateNewFolder: Boolean(parsed.shouldCreateNewFolder),
+      newFolderName: parsed.newFolderName || '',
+      summary: parsed.summary || 'تمت مراجعة محتوى الملف بالكامل وتحديد تصنيفه.',
+      classificationReason: parsed.classificationReason || 'تم اختيار المجلد الأنسب بناءً على موضوع الملف.',
+      duplicateOfExistingFileId:
+        parsed.duplicateOfExistingFileId && parsed.duplicateOfExistingFileId !== 'null'
+          ? parsed.duplicateOfExistingFileId
+          : null,
+      duplicateReason: parsed.duplicateReason || '',
+    };
+  } finally {
+    if (tempFilePath && fs.existsSync(tempFilePath)) {
+      fs.unlinkSync(tempFilePath);
+    }
+    if (uploadedGeminiFileName) {
+      ai.files.delete({ name: uploadedGeminiFileName }).catch(() => {});
+    }
+  }
+}
+
+async function startServer() {
+  // Ensure initial workspace & 5 attached files are seeded on startup
+  loadState();
+
+  const app = express();
+  app.use(express.json({ limit: '10mb' }));
+
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: 80 * 1024 * 1024, // 80MB per file
+      files: 30,
+    },
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/workspace', (_req, res) => {
+    const state = loadState();
+    res.json(state);
+  });
+
+  app.post('/api/folders', (req, res) => {
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const cleaned = sanitizeFileName(rawName);
+    if (!cleaned) {
+      res.status(400).json({ error: 'يرجى إدخال اسم صالح للمجلد.' });
+      return;
+    }
+
+    const state = loadState();
+    if (!state.folders.includes(cleaned)) {
+      state.folders.push(cleaned);
+      saveState(state);
+    }
+    res.json(state);
+  });
+
+  app.patch('/api/files/:id', (req, res) => {
+    const state = loadState();
+    const file = state.files.find((f) => f.id === req.params.id);
+    if (!file) {
+      res.status(404).json({ error: 'الملف غير موجود.' });
+      return;
+    }
+
+    const nextFolder =
+      typeof req.body?.folderName === 'string' && req.body.folderName.trim()
+        ? sanitizeFileName(req.body.folderName)
+        : file.folderName;
+
+    if (!state.folders.includes(nextFolder)) {
+      state.folders.push(nextFolder);
+    }
+
+    const { ext } = splitExtension(file.finalName);
+    const requestedName =
+      typeof req.body?.finalName === 'string' && req.body.finalName.trim()
+        ? ensureExtension(req.body.finalName, ext)
+        : file.finalName;
+
+    file.folderName = nextFolder;
+    file.finalName = deduplicateTargetFileName(requestedName, nextFolder, state.files, file.id);
+
+    // Sync lastBatchReport entry if present
+    for (const item of state.lastBatchReport) {
+      if (item.fileId === file.id) {
+        item.finalName = file.finalName;
+        item.folderName = file.folderName;
+      }
+    }
+
+    saveState(state);
+    res.json(state);
+  });
+
+  app.delete('/api/files/:id', (req, res) => {
+    const state = loadState();
+    const index = state.files.findIndex((f) => f.id === req.params.id);
+    if (index === -1) {
+      res.status(404).json({ error: 'الملف غير موجود.' });
+      return;
+    }
+    state.files.splice(index, 1);
+    state.lastBatchReport = state.lastBatchReport.filter((item) => item.fileId !== req.params.id);
+    saveState(state);
+    res.json(state);
+  });
+
+  app.post('/api/organize-files', upload.array('files', 30), async (req, res) => {
+    try {
+      const uploadedFiles = (req.files as Express.Multer.File[]) || [];
+      if (uploadedFiles.length === 0) {
+        res.status(400).json({ error: 'يرجى اختيار ملف واحد على الأقل للرفع والمراجعة.' });
+        return;
+      }
+
+      let explicitNames: string[] = [];
+      if (typeof req.body?.originalNames === 'string') {
+        try {
+          const parsedNames = JSON.parse(req.body.originalNames);
+          if (Array.isArray(parsedNames)) {
+            explicitNames = parsedNames.map((n) => String(n));
+          }
+        } catch {
+          explicitNames = [];
+        }
+      }
+
+      const ai = getGenAIClient();
+      const state = loadState();
+      const batchId = `batch-${Date.now()}`;
+      const batchReport: BatchReportItem[] = [];
+      const now = new Date().toISOString();
+
+      for (let i = 0; i < uploadedFiles.length; i++) {
+        const mf = uploadedFiles[i];
+        const originalName = decodeOriginalFilename(mf.originalname, explicitNames[i]);
+        const { ext } = splitExtension(originalName);
+        const mimeType = inferMimeType(originalName, mf.mimetype);
+        const sha256 = computeSha256(mf.buffer);
+
+        // 1. Exact SHA-256 duplicate check against existing organized files
+        const exactMatch = state.files.find((f) => f.sha256 === sha256);
+        if (exactMatch) {
+          const reason = `تطابق كامل في البصمة الرقمية (SHA-256) والمحتوى مع الملف الموجود «${exactMatch.finalName}» في مجلد «${exactMatch.folderName}»، لذا تم حذفه تلقائياً منعاً للتكرار.`;
+          state.deletedDuplicates.unshift({
+            id: `dup-${Date.now()}-${i}`,
+            originalName,
+            sizeBytes: mf.size,
+            sha256,
+            matchedFileId: exactMatch.id,
+            matchedFileName: exactMatch.finalName,
+            matchedFolderName: exactMatch.folderName,
+            duplicateType: 'exact_hash',
+            reason,
+            detectedAt: now,
+            batchId,
+          });
+          batchReport.push({
+            originalName,
+            status: 'deleted_duplicate',
+            finalName: null,
+            folderName: null,
+            matchedDuplicateName: exactMatch.finalName,
+            summary: 'ملف مطابق تماماً لملف موجود مسبقاً.',
+            reason,
+            fileId: null,
+            sizeBytes: mf.size,
+          });
+          continue;
+        }
+
+        // 2. Full content review with Gemini
+        const meaningless = isMeaninglessFileName(originalName);
+        const aiResult = await analyzeSingleFileWithGemini(ai, {
+          originalName,
+          mimeType,
+          ext,
+          buffer: mf.buffer,
+          meaninglessName: meaningless,
+          folders: state.folders,
+          existingFiles: state.files,
+        });
+
+        // 3. Content-based duplicate check flagged by Gemini
+        if (aiResult.duplicateOfExistingFileId) {
+          const semanticMatch = state.files.find((f) => f.id === aiResult.duplicateOfExistingFileId);
+          if (semanticMatch) {
+            const reason =
+              aiResult.duplicateReason ||
+              `تطابق محتوى الملف بعد المراجعة الكاملة مع الملف «${semanticMatch.finalName}» في مجلد «${semanticMatch.folderName}»، لذا تم حذفه منعاً للتكرار.`;
+            state.deletedDuplicates.unshift({
+              id: `dup-${Date.now()}-${i}`,
+              originalName,
+              sizeBytes: mf.size,
+              sha256,
+              matchedFileId: semanticMatch.id,
+              matchedFileName: semanticMatch.finalName,
+              matchedFolderName: semanticMatch.folderName,
+              duplicateType: 'content_duplicate',
+              reason,
+              detectedAt: now,
+              batchId,
+            });
+            batchReport.push({
+              originalName,
+              status: 'deleted_duplicate',
+              finalName: null,
+              folderName: null,
+              matchedDuplicateName: semanticMatch.finalName,
+              summary: aiResult.summary,
+              reason,
+              fileId: null,
+              sizeBytes: mf.size,
+            });
+            continue;
+          }
+        }
+
+        // 4. Determine folder (match existing folders or add proposed new folder)
+        let targetFolder = sanitizeFileName(aiResult.targetFolderName);
+        const existingFolderMatch = state.folders.find(
+          (f) => f.trim().toLowerCase() === targetFolder.toLowerCase()
+        );
+        if (existingFolderMatch) {
+          targetFolder = existingFolderMatch;
+        } else if (aiResult.shouldCreateNewFolder && aiResult.newFolderName.trim()) {
+          targetFolder = sanitizeFileName(aiResult.newFolderName);
+          if (!state.folders.includes(targetFolder)) {
+            state.folders.push(targetFolder);
+          }
+        } else {
+          targetFolder = state.folders[0] || 'المنهج التربوي';
+        }
+
+        // 5. Honor naming rule: keep meaningful names unchanged, rename unnamed/numeric/symbolic files
+        const namingStatus: 'renamed_after_review' | 'kept_original_name' = meaningless
+          ? 'renamed_after_review'
+          : 'kept_original_name';
+
+        const baseName = meaningless
+          ? ensureExtension(aiResult.suggestedArabicName, ext)
+          : ensureExtension(originalName, ext);
+
+        const finalName = deduplicateTargetFileName(baseName, targetFolder, state.files);
+
+        // Save blob to disk
+        fs.mkdirSync(BLOBS_DIR, { recursive: true });
+        fs.writeFileSync(getBlobPath(sha256), mf.buffer);
+
+        const newRecord: OrganizedFileRecord = {
+          id: `file-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          originalName,
+          finalName,
+          folderName: targetFolder,
+          sizeBytes: mf.size,
+          mimeType,
+          sha256,
+          namingStatus,
+          summary: aiResult.summary,
+          classificationReason: aiResult.classificationReason,
+          addedAt: now,
+          batchId,
+        };
+
+        state.files.push(newRecord);
+        batchReport.push({
+          originalName,
+          status: namingStatus,
+          finalName: newRecord.finalName,
+          folderName: newRecord.folderName,
+          matchedDuplicateName: null,
+          summary: newRecord.summary,
+          reason: newRecord.classificationReason,
+          fileId: newRecord.id,
+          sizeBytes: newRecord.sizeBytes,
+        });
+      }
+
+      state.lastBatchReport = batchReport;
+      saveState(state);
+      res.json(state);
+    } catch (error: unknown) {
+      console.error('Error in /api/organize-files:', error);
+      const message = error instanceof Error ? error.message : 'حدث خطأ أثناء مراجعة الملفات وتصنيفها.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/reset-initial', (_req, res) => {
+    const state = seedInitialWorkspace();
+    res.json(state);
+  });
+
+  app.get('/api/download/file/:id', (req, res) => {
+    const state = loadState();
+    const file = state.files.find((f) => f.id === req.params.id);
+    if (!file) {
+      res.status(404).json({ error: 'الملف غير موجود.' });
+      return;
+    }
+
+    const blobPath = getBlobPath(file.sha256);
+    if (!fs.existsSync(blobPath)) {
+      res.status(404).json({ error: 'تعذر العثور على محتوى الملف المحفوظ.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Disposition', makeContentDisposition(file.finalName, 'attachment'));
+    res.sendFile(blobPath);
+  });
+
+  app.get('/api/preview/file/:id', (req, res) => {
+    const state = loadState();
+    const file = state.files.find((f) => f.id === req.params.id);
+    if (!file) {
+      res.status(404).json({ error: 'الملف غير موجود.' });
+      return;
+    }
+
+    const blobPath = getBlobPath(file.sha256);
+    if (!fs.existsSync(blobPath)) {
+      res.status(404).json({ error: 'تعذر العثور على محتوى الملف المحفوظ.' });
+      return;
+    }
+
+    const contentType =
+      file.mimeType && file.mimeType !== 'application/octet-stream'
+        ? file.mimeType
+        : inferMimeType(file.finalName, file.mimeType);
+
+    res.setHeader(
+      'Content-Type',
+      contentType.startsWith('text/') ? `${contentType}; charset=utf-8` : contentType
+    );
+    res.setHeader('Content-Disposition', makeContentDisposition(file.finalName, 'inline'));
+    res.sendFile(blobPath);
+  });
+
+  app.get('/api/preview/text/:id', async (req, res) => {
+    try {
+      const state = loadState();
+      const file = state.files.find((f) => f.id === req.params.id);
+      if (!file) {
+        res.status(404).json({ error: 'الملف غير موجود.' });
+        return;
+      }
+
+      const blobPath = getBlobPath(file.sha256);
+      if (!fs.existsSync(blobPath)) {
+        res.status(404).json({ error: 'تعذر العثور على محتوى الملف المحفوظ.' });
+        return;
+      }
+
+      const buffer = fs.readFileSync(blobPath);
+      const { ext } = splitExtension(file.finalName);
+
+      if (isTextReadableMime(file.mimeType, ext)) {
+        const rawText = buffer.toString('utf8');
+        const truncated = rawText.length > 200000;
+        res.json({ text: rawText.slice(0, 200000), truncated });
+        return;
+      }
+
+      if (['docx', 'pptx', 'xlsx'].includes(ext)) {
+        const extracted = await extractOfficeXmlText(buffer);
+        if (extracted) {
+          res.json({ text: extracted, truncated: false });
+          return;
+        }
+      }
+
+      res.status(415).json({ error: 'هذا النوع لا يدعم المعاينة النصية المباشرة.' });
+    } catch (error) {
+      console.error('Error previewing text:', error);
+      res.status(500).json({ error: 'تعذر قراءة محتوى الملف للمعاينة.' });
+    }
+  });
+
+  app.get('/api/download/folder/:folderName', async (req, res) => {
+    try {
+      const state = loadState();
+      const folderName = req.params.folderName;
+      if (!state.folders.includes(folderName)) {
+        res.status(404).json({ error: 'المجلد غير موجود.' });
+        return;
+      }
+
+      const folderFiles = state.files.filter((f) => f.folderName === folderName);
+      const zip = new JSZip();
+
+      for (const f of folderFiles) {
+        const blobPath = getBlobPath(f.sha256);
+        if (fs.existsSync(blobPath)) {
+          zip.file(f.finalName, fs.readFileSync(blobPath));
+        }
+      }
+
+      const zipBuffer = await zip.generateAsync({
+        type: 'nodebuffer',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 },
+      });
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', makeContentDisposition(`${folderName}.zip`));
+      res.send(zipBuffer);
+    } catch (error) {
+      console.error('Error building folder ZIP:', error);
+      res.status(500).json({ error: 'تعذر إنشاء الملف المضغوط للمجلد.' });
+    }
+  });
+
+  app.get('/api/download/all', async (_req, res) => {
+    try {
+      const state = loadState();
+      const zip = new JSZip();
+
+      for (const folderName of state.folders) {
+        zip.folder(folderName);
+      }
+
+      for (const f of state.files) {
+        const blobPath = getBlobPath(f.sha256);
+        if (fs.existsSync(blobPath)) {
+          zip.file(`${f.folderName}/${f.finalName}`, fs.readFileSync(blobPath));
+        }
+      }
+
+      const zipBuffer = await zip.generateAsync({
+        type: 'nodebuffer',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 },
+      });
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', makeContentDisposition('جميع_المجلدات_المنظمة.zip'));
+      res.send(zipBuffer);
+    } catch (error) {
+      console.error('Error building full archive ZIP:', error);
+      res.status(500).json({ error: 'تعذر إنشاء الأرشيف المضغوط الكامل.' });
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

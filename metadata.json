@@ -1,0 +1,6 @@
+{
+  "name": "منظّم المناهج والملفات",
+  "description": "نظام ذكي لمراجعة الملفات بالكامل، تسمية الملفات غير المسماة أو المرمّزة، حذف الملفات المكررة، وتصنيفها وتنزيلها فردياً أو كمجلدات أو ملف مضغوط كامل.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
