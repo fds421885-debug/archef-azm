@@ -2,7 +2,7 @@ export type FileNamingStatus = 'renamed_after_review' | 'kept_original_name';
 
 export interface OrganizedFile {
   id: string;
-  originalName: string;
+  originalName: string; 
   finalName: string;
   folderName: string;
   sizeBytes: number;
