@@ -30,6 +30,7 @@ import {
   runSmartAudit,
   updateOrganizedFile,
   uploadAndOrganizeFiles,
+  type UploadProgressInfo,
 } from './services/organizerApi';
 import { OrganizedFile, SmartAuditReport, WorkspaceSnapshot } from './types/organizer';
 
@@ -54,6 +55,7 @@ export default function App() {
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [uploadTargetFolder, setUploadTargetFolder] = useState<string>('AUTO');
   const [isProcessingBatch, setIsProcessingBatch] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressInfo | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -169,9 +171,17 @@ export default function App() {
   const handleProcessUpload = async () => {
     if (pendingFiles.length === 0 || isProcessingBatch) return;
     setIsProcessingBatch(true);
+    setUploadProgress(null);
     setErrorMessage(null);
+    let completedCount = 0;
     try {
-      const updated = await uploadAndOrganizeFiles(pendingFiles, uploadTargetFolder);
+      const updated = await uploadAndOrganizeFiles(pendingFiles, uploadTargetFolder, {
+        onProgress: (info) => setUploadProgress(info),
+        onFileComplete: (partialWorkspace, completedIdx) => {
+          completedCount = completedIdx + 1;
+          setWorkspace(partialWorkspace);
+        },
+      });
       setWorkspace(updated);
       setPendingFiles([]);
       if (uploadTargetFolder !== 'AUTO') {
@@ -181,9 +191,13 @@ export default function App() {
         setActiveTab('report');
       }
     } catch (err) {
+      if (completedCount > 0) {
+        setPendingFiles((prev) => prev.slice(completedCount));
+      }
       setErrorMessage(err instanceof Error ? err.message : 'تعذر رفع الملفات المحددة.');
     } finally {
       setIsProcessingBatch(false);
+      setUploadProgress(null);
     }
   };
 
@@ -666,7 +680,7 @@ export default function App() {
                           type="button"
                           onClick={() => handleRemovePending(idx)}
                           disabled={isProcessingBatch}
-                          className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0"
+                          className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0 disabled:opacity-40"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
@@ -676,6 +690,34 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            {isProcessingBatch && uploadProgress && (
+              <div className="mt-3 px-4 py-3 bg-blue-50/70 border border-blue-200 rounded-lg space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0 text-slate-800">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                    <span className="font-semibold shrink-0">
+                      ملف {uploadProgress.fileIndex} من {uploadProgress.totalFiles}:
+                    </span>
+                    <span className="truncate font-mono text-slate-700" dir="auto">
+                      {uploadProgress.fileName}
+                    </span>
+                  </div>
+                  <span className="font-medium text-blue-800 shrink-0">
+                    {uploadProgress.phase === 'uploading'
+                      ? `جاري الرفع (${uploadProgress.percent}%)`
+                      : uploadTargetFolder === 'AUTO'
+                        ? 'جاري المراجعة والحفظ في ملفات المشروع...'
+                        : 'جاري الحفظ في ملفات المشروع...'}
+                  </span>
+                </div>
+                <progress
+                  value={uploadProgress.percent}
+                  max={100}
+                  className="w-full h-2 rounded-full overflow-hidden [&::-webkit-progress-bar]:bg-slate-200 [&::-webkit-progress-value]:bg-blue-600 [&::-moz-progress-bar]:bg-blue-600"
+                />
+              </div>
+            )}
           </section>
 
           {/* Compact Metric Summary Row (unboxed metadata style) */}

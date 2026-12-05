@@ -68,7 +68,6 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     let cancelled = false;
     let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
     let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
-    const controller = new AbortController();
 
     setLoadingDoc(true);
     setPdfError(null);
@@ -78,15 +77,9 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
     (async () => {
       try {
-        const res = await fetch(previewUrl, { signal: controller.signal });
-        if (!res.ok) {
-          throw new Error('تعذر تحميل ملف PDF للمعاينة.');
-        }
-        const buffer = await res.arrayBuffer();
-        if (cancelled) return;
-
         loadingTask = pdfjsLib.getDocument({
-          data: new Uint8Array(buffer),
+          url: previewUrl,
+          rangeChunkSize: 65536,
         });
         loadedDoc = await loadingTask.promise;
         if (cancelled) {
@@ -96,10 +89,10 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         setPdfDoc(loadedDoc);
         setNumPages(loadedDoc.numPages);
       } catch (err) {
-        if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) {
+        if (cancelled || (err instanceof Error && err.name === 'AbortException')) {
           return;
         }
-        setPdfError(err instanceof Error ? err.message : 'تعذر عرض ملف PDF.');
+        setPdfError(err instanceof Error ? err.message : 'تعذر عرض ملف PDF للمعاينة.');
       } finally {
         if (!cancelled) {
           setLoadingDoc(false);
@@ -109,7 +102,6 @@ const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
     return () => {
       cancelled = true;
-      controller.abort();
       if (loadedDoc) {
         loadedDoc.cleanup().catch(() => {});
       }

@@ -28,7 +28,9 @@ const DEFAULT_FOLDERS: string[] = [
 
 const WORKSPACE_DIR = path.resolve(__dirname, 'storage');
 const BLOBS_DIR = path.join(WORKSPACE_DIR, 'blobs');
+const LIBRARY_DIR = path.join(WORKSPACE_DIR, 'library');
 const STATE_FILE = path.join(WORKSPACE_DIR, 'state.json');
+const TMP_UPLOADS_DIR = path.join(WORKSPACE_DIR, 'tmp-uploads');
 const LEGACY_WORKSPACE_DIR = path.join(os.tmpdir(), 'curriculum-organizer-workspace-v1');
 
 interface OrganizedFileRecord {
@@ -237,10 +239,105 @@ function makeContentDisposition(filename: string, disposition: 'attachment' | 'i
   return `${disposition}; filename="${safeAscii}"; filename*=UTF-8''${encodedUtf8}`;
 }
 
+function computeFileSha256(filePath: string): { sha256: string; sizeBytes: number } {
+  const hasher = crypto.createHash('sha256');
+  const buf = Buffer.allocUnsafe(4 * 1024 * 1024);
+  const fd = fs.openSync(filePath, 'r');
+  let totalSize = 0;
+  try {
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hasher.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+      totalSize += bytesRead;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { sha256: hasher.digest('hex'), sizeBytes: totalSize };
+}
+
+function syncLibraryDirectory(state: WorkspaceState): void {
+  try {
+    fs.mkdirSync(LIBRARY_DIR, { recursive: true });
+
+    const expectedFolders = new Map<string, string>();
+    for (const folder of state.folders) {
+      const safeFolder = sanitizeFileName(folder) || 'ملفات';
+      expectedFolders.set(folder, safeFolder);
+      fs.mkdirSync(path.join(LIBRARY_DIR, safeFolder), { recursive: true });
+    }
+
+    const expectedFilesByFolder = new Map<string, Set<string>>();
+    for (const safeFolder of expectedFolders.values()) {
+      expectedFilesByFolder.set(safeFolder, new Set());
+    }
+
+    for (const file of state.files) {
+      const safeFolder =
+        expectedFolders.get(file.folderName) || sanitizeFileName(file.folderName) || 'ملفات';
+      const folderDir = path.join(LIBRARY_DIR, safeFolder);
+      fs.mkdirSync(folderDir, { recursive: true });
+      if (!expectedFilesByFolder.has(safeFolder)) {
+        expectedFilesByFolder.set(safeFolder, new Set());
+      }
+
+      const safeFile = sanitizeFileName(file.finalName) || `${file.id}.bin`;
+      expectedFilesByFolder.get(safeFolder)!.add(safeFile);
+
+      const blobPath = getBlobPath(file.sha256);
+      if (!fs.existsSync(blobPath)) continue;
+
+      const targetPath = path.join(folderDir, safeFile);
+      const blobStat = fs.statSync(blobPath);
+      let needsWrite = true;
+      if (fs.existsSync(targetPath)) {
+        const targetStat = fs.statSync(targetPath);
+        if (targetStat.size === blobStat.size && targetStat.ino === blobStat.ino) {
+          needsWrite = false;
+        } else {
+          fs.unlinkSync(targetPath);
+        }
+      }
+      if (needsWrite) {
+        try {
+          fs.linkSync(blobPath, targetPath);
+        } catch {
+          fs.copyFileSync(blobPath, targetPath);
+        }
+      }
+    }
+
+    // Remove stale files and folders not in workspace state
+    for (const entry of fs.readdirSync(LIBRARY_DIR, { withFileTypes: true })) {
+      const fullFolderPath = path.join(LIBRARY_DIR, entry.name);
+      if (!entry.isDirectory()) {
+        fs.unlinkSync(fullFolderPath);
+        continue;
+      }
+      const allowedFiles = expectedFilesByFolder.get(entry.name);
+      if (!allowedFiles) {
+        fs.rmSync(fullFolderPath, { recursive: true, force: true });
+        continue;
+      }
+      for (const fileEntry of fs.readdirSync(fullFolderPath, { withFileTypes: true })) {
+        const fullFilePath = path.join(fullFolderPath, fileEntry.name);
+        if (fileEntry.isDirectory()) {
+          fs.rmSync(fullFilePath, { recursive: true, force: true });
+        } else if (!allowedFiles.has(fileEntry.name)) {
+          fs.unlinkSync(fullFilePath);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Could not sync storage/library directory:', err);
+  }
+}
+
 function saveState(state: WorkspaceState): void {
   fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
   fs.mkdirSync(BLOBS_DIR, { recursive: true });
   fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
+  syncLibraryDirectory(state);
 }
 
 function getBlobPath(sha256: string): string {
@@ -1037,16 +1134,15 @@ function runSmartStorageAudit(state: WorkspaceState): {
     ...walkFilesRecursively(incomingRoot),
   ];
 
-  const diskByHash = new Map<string, { fullPath: string; relToIncoming: string | null; buffer: Buffer }>();
+  const diskByHash = new Map<string, { fullPath: string; relToIncoming: string | null; sizeBytes: number }>();
   for (const fullPath of candidateDiskFiles) {
     try {
-      const buffer = fs.readFileSync(fullPath);
-      const sha256 = computeSha256(buffer);
+      const { sha256, sizeBytes } = computeFileSha256(fullPath);
       if (!diskByHash.has(sha256)) {
         const relToIncoming = fullPath.startsWith(incomingRoot + path.sep)
           ? path.relative(incomingRoot, fullPath)
           : null;
-        diskByHash.set(sha256, { fullPath, relToIncoming, buffer });
+        diskByHash.set(sha256, { fullPath, relToIncoming, sizeBytes });
       }
     } catch {
       // Ignore unreadable files
@@ -1071,7 +1167,7 @@ function runSmartStorageAudit(state: WorkspaceState): {
     const diskMatch = diskByHash.get(file.sha256);
     const legacyBlobPath = path.join(LEGACY_WORKSPACE_DIR, 'blobs', file.sha256);
     if (diskMatch) {
-      fs.writeFileSync(blobPath, diskMatch.buffer);
+      fs.copyFileSync(diskMatch.fullPath, blobPath);
       repairedCount += 1;
       verifiedCount += 1;
     } else if (fs.existsSync(legacyBlobPath)) {
@@ -1114,13 +1210,13 @@ function runSmartStorageAudit(state: WorkspaceState): {
       state.files
     );
 
-    fs.writeFileSync(getBlobPath(sha256), info.buffer);
+    fs.copyFileSync(info.fullPath, getBlobPath(sha256));
     const record: OrganizedFileRecord = {
       id: `file-audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       originalName: rawBaseName,
       finalName,
       folderName: targetFolder,
-      sizeBytes: info.buffer.length,
+      sizeBytes: info.sizeBytes,
       mimeType: inferMimeType(finalName, 'application/octet-stream'),
       sha256,
       namingStatus: 'kept_original_name',
@@ -1151,6 +1247,8 @@ function runSmartStorageAudit(state: WorkspaceState): {
 
   if (stateChanged || repairedCount > 0) {
     saveState(state);
+  } else {
+    syncLibraryDirectory(state);
   }
 
   return {
@@ -1254,14 +1352,33 @@ async function analyzeSingleFileWithGemini(
     originalName: string;
     mimeType: string;
     ext: string;
-    buffer: Buffer;
+    buffer?: Buffer;
+    filePath?: string;
+    sizeBytes: number;
     meaninglessName: boolean;
     folders: string[];
     existingFiles: OrganizedFileRecord[];
     chosenFolder?: string;
   }
 ): Promise<AIFileAnalysis> {
-  const { originalName, mimeType, ext, buffer, meaninglessName, folders, existingFiles, chosenFolder } = params;
+  const {
+    originalName,
+    mimeType,
+    ext,
+    buffer,
+    filePath,
+    sizeBytes,
+    meaninglessName,
+    folders,
+    existingFiles,
+    chosenFolder,
+  } = params;
+
+  const getFileBuffer = (): Buffer => {
+    if (buffer) return buffer;
+    if (filePath && fs.existsSync(filePath)) return fs.readFileSync(filePath);
+    throw new Error('تعذر قراءة محتوى الملف.');
+  };
 
   const parts: Array<
     | { text: string }
@@ -1297,33 +1414,37 @@ async function analyzeSingleFileWithGemini(
     parts.push({ text: promptText });
 
     if (isTextReadableMime(mimeType, ext)) {
-      const textContent = buffer.toString('utf8').slice(0, 120000);
+      const textContent = getFileBuffer().toString('utf8').slice(0, 120000);
       parts.push({ text: `محتوى الملف النصي الكامل:\n${textContent}` });
     } else if (['docx', 'pptx', 'xlsx'].includes(ext)) {
-      const extractedText = await extractOfficeXmlText(buffer);
+      const extractedText = await extractOfficeXmlText(getFileBuffer());
       if (extractedText) {
         parts.push({ text: `النص المستخرج من مستند Office (${ext}):\n${extractedText}` });
       } else {
         parts.push({ text: `تعذر استخراج نص صريح من ملف ${ext}. اعتمد على البيانات المتاحة.` });
       }
     } else if (isGeminiMultimodalSupported(mimeType)) {
-      if (buffer.length <= 4 * 1024 * 1024) {
+      if (sizeBytes <= 4 * 1024 * 1024) {
         parts.push({
           inlineData: {
             mimeType,
-            data: buffer.toString('base64'),
+            data: getFileBuffer().toString('base64'),
           },
         });
       } else {
-        // Large PDF/media (>4MB): upload via Gemini Files API for full multi-page review
-        const safeExt = ext ? `.${ext}` : '.bin';
-        tempFilePath = path.join(
-          os.tmpdir(),
-          `gemini-upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${safeExt}`
-        );
-        fs.writeFileSync(tempFilePath, buffer);
+        // Large PDF/media (>4MB): upload via Gemini Files API directly from disk
+        let uploadSourcePath = filePath;
+        if (!uploadSourcePath || !fs.existsSync(uploadSourcePath)) {
+          const safeExt = ext ? `.${ext}` : '.bin';
+          tempFilePath = path.join(
+            os.tmpdir(),
+            `gemini-upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${safeExt}`
+          );
+          fs.writeFileSync(tempFilePath, getFileBuffer());
+          uploadSourcePath = tempFilePath;
+        }
         const uploaded = await ai.files.upload({
-          file: tempFilePath,
+          file: uploadSourcePath,
           config: {
             mimeType,
             displayName: sanitizeFileName(originalName) || 'uploaded-document',
@@ -1332,14 +1453,18 @@ async function analyzeSingleFileWithGemini(
         uploadedGeminiFileName = uploaded.name ?? null;
 
         let fileUri = uploaded.uri;
-        let state = uploaded.state;
+        let fileState = uploaded.state;
         let attempts = 0;
-        while (state === 'PROCESSING' && uploadedGeminiFileName && attempts < 15) {
+        while (fileState === 'PROCESSING' && uploadedGeminiFileName && attempts < 40) {
           await new Promise((r) => setTimeout(r, 1500));
           const checked = await ai.files.get({ name: uploadedGeminiFileName });
-          state = checked.state;
+          fileState = checked.state;
           fileUri = checked.uri;
           attempts += 1;
+        }
+
+        if (fileState === 'FAILED') {
+          throw new Error('تعذر تحليل الملف الكبير في خدمة المراجعة. يمكنك اختيار مجلد محدد للرفع المباشر.');
         }
 
         if (fileUri) {
@@ -1353,7 +1478,7 @@ async function analyzeSingleFileWithGemini(
       }
     } else {
       parts.push({
-        text: `تنبيه: نوع الملف (${mimeType}) غير قابل للقراءة المباشرة، صنفه استناداً إلى اسمه وحجمه (${buffer.length} بايت).`,
+        text: `تنبيه: نوع الملف (${mimeType}) غير قابل للقراءة المباشرة، صنفه استناداً إلى اسمه وحجمه (${sizeBytes} بايت).`,
       });
     }
 
@@ -1436,9 +1561,253 @@ async function analyzeSingleFileWithGemini(
   }
 }
 
+function cleanStaleUploadDirs() {
+  if (!fs.existsSync(TMP_UPLOADS_DIR)) return;
+  const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+  for (const entry of fs.readdirSync(TMP_UPLOADS_DIR, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(TMP_UPLOADS_DIR, entry.name);
+    try {
+      const stat = fs.statSync(dir);
+      if (stat.mtimeMs < twoHoursAgo) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
+async function processSingleUploadedFile(params: {
+  state: WorkspaceState;
+  sourceFilePath?: string;
+  sourceBuffer?: Buffer;
+  originalName: string;
+  providedMimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  chosenFolder?: string;
+  batchId: string;
+  index: number;
+  ai: GoogleGenAI | null;
+}): Promise<BatchReportItem> {
+  const {
+    state,
+    sourceFilePath,
+    sourceBuffer,
+    originalName,
+    providedMimeType,
+    sizeBytes,
+    sha256,
+    chosenFolder,
+    batchId,
+    index,
+    ai,
+  } = params;
+
+  const { ext } = splitExtension(originalName);
+  const mimeType = inferMimeType(originalName, providedMimeType);
+  const now = new Date().toISOString();
+
+  const persistBlob = () => {
+    fs.mkdirSync(BLOBS_DIR, { recursive: true });
+    const dest = getBlobPath(sha256);
+    if (fs.existsSync(dest)) return;
+    if (sourceFilePath && fs.existsSync(sourceFilePath)) {
+      fs.copyFileSync(sourceFilePath, dest);
+    } else if (sourceBuffer) {
+      fs.writeFileSync(dest, sourceBuffer);
+    } else {
+      throw new Error('تعذر العثور على بيانات الملف لحفظها.');
+    }
+  };
+
+  // Direct upload into a chosen folder (no AI review)
+  if (chosenFolder) {
+    const matchedExisting = state.folders.find(
+      (f) => f.trim().toLowerCase() === chosenFolder.toLowerCase()
+    );
+    const targetFolder = matchedExisting || chosenFolder;
+    if (!state.folders.includes(targetFolder)) {
+      state.folders.push(targetFolder);
+    }
+    const baseName = ensureExtension(originalName, ext);
+    const finalName = deduplicateTargetFileName(baseName, targetFolder, state.files);
+
+    persistBlob();
+
+    const directSummary = `تم رفع الملف مباشرة إلى مجلد «${targetFolder}» كما هو دون مراجعة آلية.`;
+    const directReason = `اختار المستخدم مجلد «${targetFolder}» يدوياً وحفظ الملف باسمه كما رُفع.`;
+
+    const newRecord: OrganizedFileRecord = {
+      id: `file-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+      originalName,
+      finalName,
+      folderName: targetFolder,
+      sizeBytes,
+      mimeType,
+      sha256,
+      namingStatus: 'kept_original_name',
+      summary: directSummary,
+      classificationReason: directReason,
+      addedAt: now,
+      batchId,
+    };
+
+    state.files.push(newRecord);
+    return {
+      originalName,
+      status: 'kept_original_name',
+      finalName: newRecord.finalName,
+      folderName: newRecord.folderName,
+      matchedDuplicateName: null,
+      summary: newRecord.summary,
+      reason: newRecord.classificationReason,
+      fileId: newRecord.id,
+      sizeBytes: newRecord.sizeBytes,
+    };
+  }
+
+  // 1. Exact SHA-256 duplicate check against existing organized files
+  const exactMatch = state.files.find((f) => f.sha256 === sha256);
+  if (exactMatch) {
+    const reason = `تطابق كامل في البصمة الرقمية (SHA-256) والمحتوى مع الملف الموجود «${exactMatch.finalName}» في مجلد «${exactMatch.folderName}»، لذا تم حذفه تلقائياً منعاً للتكرار.`;
+    state.deletedDuplicates.unshift({
+      id: `dup-${Date.now()}-${index}`,
+      originalName,
+      sizeBytes,
+      sha256,
+      matchedFileId: exactMatch.id,
+      matchedFileName: exactMatch.finalName,
+      matchedFolderName: exactMatch.folderName,
+      duplicateType: 'exact_hash',
+      reason,
+      detectedAt: now,
+      batchId,
+    });
+    return {
+      originalName,
+      status: 'deleted_duplicate',
+      finalName: null,
+      folderName: null,
+      matchedDuplicateName: exactMatch.finalName,
+      summary: 'ملف مطابق تماماً لملف موجود مسبقاً.',
+      reason,
+      fileId: null,
+      sizeBytes,
+    };
+  }
+
+  // 2. Full content review with Gemini
+  const meaningless = isMeaninglessFileName(originalName);
+  const aiResult = await analyzeSingleFileWithGemini(ai!, {
+    originalName,
+    mimeType,
+    ext,
+    buffer: sourceBuffer,
+    filePath: sourceFilePath,
+    sizeBytes,
+    meaninglessName: meaningless,
+    folders: state.folders,
+    existingFiles: state.files,
+  });
+
+  // 3. Content-based duplicate check flagged by Gemini
+  if (aiResult.duplicateOfExistingFileId) {
+    const semanticMatch = state.files.find((f) => f.id === aiResult.duplicateOfExistingFileId);
+    if (semanticMatch) {
+      const reason =
+        aiResult.duplicateReason ||
+        `تطابق محتوى الملف بعد المراجعة الكاملة مع الملف «${semanticMatch.finalName}» في مجلد «${semanticMatch.folderName}»، لذا تم حذفه منعاً للتكرار.`;
+      state.deletedDuplicates.unshift({
+        id: `dup-${Date.now()}-${index}`,
+        originalName,
+        sizeBytes,
+        sha256,
+        matchedFileId: semanticMatch.id,
+        matchedFileName: semanticMatch.finalName,
+        matchedFolderName: semanticMatch.folderName,
+        duplicateType: 'content_duplicate',
+        reason,
+        detectedAt: now,
+        batchId,
+      });
+      return {
+        originalName,
+        status: 'deleted_duplicate',
+        finalName: null,
+        folderName: null,
+        matchedDuplicateName: semanticMatch.finalName,
+        summary: aiResult.summary,
+        reason,
+        fileId: null,
+        sizeBytes,
+      };
+    }
+  }
+
+  // 4. Determine folder (match existing folders or proposed new folder)
+  let targetFolder = sanitizeFileName(aiResult.targetFolderName);
+  const existingFolderMatch = state.folders.find(
+    (f) => f.trim().toLowerCase() === targetFolder.toLowerCase()
+  );
+  if (existingFolderMatch) {
+    targetFolder = existingFolderMatch;
+  } else if (aiResult.shouldCreateNewFolder && aiResult.newFolderName.trim()) {
+    targetFolder = sanitizeFileName(aiResult.newFolderName);
+    if (!state.folders.includes(targetFolder)) {
+      state.folders.push(targetFolder);
+    }
+  } else {
+    targetFolder = state.folders[0] || 'المنهج التربوي';
+  }
+
+  // 5. Honor naming rule: keep meaningful names unchanged, rename unnamed/numeric/symbolic files
+  const namingStatus: 'renamed_after_review' | 'kept_original_name' = meaningless
+    ? 'renamed_after_review'
+    : 'kept_original_name';
+
+  const baseName = meaningless
+    ? ensureExtension(aiResult.suggestedArabicName, ext)
+    : ensureExtension(originalName, ext);
+
+  const finalName = deduplicateTargetFileName(baseName, targetFolder, state.files);
+
+  persistBlob();
+
+  const newRecord: OrganizedFileRecord = {
+    id: `file-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+    originalName,
+    finalName,
+    folderName: targetFolder,
+    sizeBytes,
+    mimeType,
+    sha256,
+    namingStatus,
+    summary: aiResult.summary,
+    classificationReason: aiResult.classificationReason,
+    addedAt: now,
+    batchId,
+  };
+
+  state.files.push(newRecord);
+  return {
+    originalName,
+    status: namingStatus,
+    finalName: newRecord.finalName,
+    folderName: newRecord.folderName,
+    matchedDuplicateName: null,
+    summary: newRecord.summary,
+    reason: newRecord.classificationReason,
+    fileId: newRecord.id,
+    sizeBytes: newRecord.sizeBytes,
+  };
+}
+
 async function startServer() {
   // Ensure initial workspace is seeded and all project files are audited & saved inside storage/
   runSmartStorageAudit(loadState());
+  cleanStaleUploadDirs();
 
   const app = express();
   app.use(express.json({ limit: '10mb' }));
@@ -1446,8 +1815,16 @@ async function startServer() {
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
-      fileSize: 80 * 1024 * 1024, // 80MB per file
+      fileSize: 500 * 1024 * 1024, // 500MB per file
       files: 30,
+    },
+  });
+
+  const chunkUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: 16 * 1024 * 1024, // 16MB per chunk (client uses 4MB chunks)
+      files: 1,
     },
   });
 
@@ -1539,6 +1916,155 @@ async function startServer() {
     res.json(state);
   });
 
+  app.post('/api/uploads/init', (req, res) => {
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : 'file';
+    const totalSize = Number(req.body?.totalSize);
+    const totalChunks = Number(req.body?.totalChunks);
+
+    if (!Number.isFinite(totalChunks) || totalChunks < 1 || totalChunks > 2000) {
+      res.status(400).json({ error: 'عدد أجزاء الملف غير صالح للرفع.' });
+      return;
+    }
+    if (!Number.isFinite(totalSize) || totalSize < 0 || totalSize > 500 * 1024 * 1024) {
+      res.status(400).json({ error: 'حجم الملف يتجاوز الحد المسموح به (500 MB).' });
+      return;
+    }
+
+    const uploadId = crypto.randomUUID();
+    const uploadDir = path.join(TMP_UPLOADS_DIR, uploadId);
+    fs.mkdirSync(uploadDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(uploadDir, 'meta.json'),
+      JSON.stringify({ fileName, totalSize, totalChunks, createdAt: Date.now() }),
+      'utf8'
+    );
+
+    res.json({ uploadId });
+  });
+
+  app.post('/api/uploads/chunk', chunkUpload.single('chunk'), (req, res) => {
+    const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId : '';
+    const chunkIndex = Number(req.body?.chunkIndex);
+
+    if (!/^[a-zA-Z0-9_-]+$/.test(uploadId)) {
+      res.status(400).json({ error: 'معرف جلسة الرفع غير صالح.' });
+      return;
+    }
+
+    const uploadDir = path.join(TMP_UPLOADS_DIR, uploadId);
+    const metaPath = path.join(uploadDir, 'meta.json');
+    if (!fs.existsSync(metaPath)) {
+      res.status(404).json({ error: 'انتهت جلسة الرفع أو غير موجودة، يرجى إعادة المحاولة.' });
+      return;
+    }
+
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as { totalChunks: number };
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= meta.totalChunks) {
+      res.status(400).json({ error: 'رقم جزء الملف غير صالح.' });
+      return;
+    }
+
+    if (!req.file?.buffer) {
+      res.status(400).json({ error: 'بيانات جزء الملف مفقودة.' });
+      return;
+    }
+
+    const chunkPath = path.join(uploadDir, `chunk_${String(chunkIndex).padStart(6, '0')}`);
+    fs.writeFileSync(chunkPath, req.file.buffer);
+    res.json({ ok: true, chunkIndex });
+  });
+
+  app.post('/api/uploads/complete', async (req, res) => {
+    const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId : '';
+    if (!/^[a-zA-Z0-9_-]+$/.test(uploadId)) {
+      res.status(400).json({ error: 'معرف جلسة الرفع غير صالح.' });
+      return;
+    }
+
+    const uploadDir = path.join(TMP_UPLOADS_DIR, uploadId);
+    const metaPath = path.join(uploadDir, 'meta.json');
+    if (!fs.existsSync(metaPath)) {
+      res.status(404).json({ error: 'تعذر العثور على بيانات الملف المرفوع.' });
+      return;
+    }
+
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+        fileName: string;
+        totalSize: number;
+        totalChunks: number;
+      };
+      const originalName =
+        typeof req.body?.originalName === 'string' && req.body.originalName.trim()
+          ? req.body.originalName.trim()
+          : meta.fileName;
+      const providedMimeType =
+        typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'application/octet-stream';
+      const rawChosenFolder =
+        typeof req.body?.targetFolder === 'string' ? sanitizeFileName(req.body.targetFolder) : '';
+      const chosenFolder = rawChosenFolder && rawChosenFolder !== 'AUTO' ? rawChosenFolder : undefined;
+      const batchId =
+        typeof req.body?.batchId === 'string' && req.body.batchId.trim()
+          ? req.body.batchId.trim()
+          : `batch-${Date.now()}`;
+      const resetBatchReport = Boolean(req.body?.resetBatchReport);
+      const fileIndex = Number.isFinite(Number(req.body?.fileIndex)) ? Number(req.body.fileIndex) : 0;
+
+      const assembledPath = path.join(uploadDir, 'assembled.bin');
+      const hasher = crypto.createHash('sha256');
+      let assembledSize = 0;
+
+      const outFd = fs.openSync(assembledPath, 'w');
+      try {
+        for (let idx = 0; idx < meta.totalChunks; idx++) {
+          const chunkPath = path.join(uploadDir, `chunk_${String(idx).padStart(6, '0')}`);
+          if (!fs.existsSync(chunkPath)) {
+            res.status(400).json({ error: `الجزء رقم ${idx + 1} من الملف مفقود.` });
+            return;
+          }
+          const chunkBuf = fs.readFileSync(chunkPath);
+          fs.writeSync(outFd, chunkBuf);
+          hasher.update(chunkBuf);
+          assembledSize += chunkBuf.length;
+          fs.unlinkSync(chunkPath);
+        }
+      } finally {
+        fs.closeSync(outFd);
+      }
+
+      const sha256 = hasher.digest('hex');
+      const state = loadState();
+      const ai = chosenFolder ? null : getGenAIClient();
+
+      const item = await processSingleUploadedFile({
+        state,
+        sourceFilePath: assembledPath,
+        originalName,
+        providedMimeType,
+        sizeBytes: assembledSize,
+        sha256,
+        chosenFolder,
+        batchId,
+        index: fileIndex,
+        ai,
+      });
+
+      if (resetBatchReport) {
+        state.lastBatchReport = [item];
+      } else {
+        state.lastBatchReport.push(item);
+      }
+      saveState(state);
+      res.json({ workspace: state, item });
+    } catch (error: unknown) {
+      console.error('Error in /api/uploads/complete:', error);
+      const message = error instanceof Error ? error.message : 'حدث خطأ أثناء حفظ أو مراجعة الملف.';
+      res.status(500).json({ error: message });
+    } finally {
+      fs.rmSync(uploadDir, { recursive: true, force: true });
+    }
+  });
+
   app.post('/api/organize-files', upload.array('files', 30), async (req, res) => {
     try {
       const uploadedFiles = (req.files as Express.Multer.File[]) || [];
@@ -1564,202 +2090,27 @@ async function startServer() {
       const chosenFolder = rawChosenFolder && rawChosenFolder !== 'AUTO' ? rawChosenFolder : undefined;
 
       const state = loadState();
-      if (chosenFolder && !state.folders.includes(chosenFolder)) {
-        state.folders.push(chosenFolder);
-      }
       const ai = chosenFolder ? null : getGenAIClient();
       const batchId = `batch-${Date.now()}`;
       const batchReport: BatchReportItem[] = [];
-      const now = new Date().toISOString();
 
       for (let i = 0; i < uploadedFiles.length; i++) {
         const mf = uploadedFiles[i];
         const originalName = decodeOriginalFilename(mf.originalname, explicitNames[i]);
-        const { ext } = splitExtension(originalName);
-        const mimeType = inferMimeType(originalName, mf.mimetype);
         const sha256 = computeSha256(mf.buffer);
-
-        // If the user explicitly chose a folder, upload directly as-is without AI review
-        if (chosenFolder) {
-          const matchedExisting = state.folders.find(
-            (f) => f.trim().toLowerCase() === chosenFolder.toLowerCase()
-          );
-          const targetFolder = matchedExisting || chosenFolder;
-          const baseName = ensureExtension(originalName, ext);
-          const finalName = deduplicateTargetFileName(baseName, targetFolder, state.files);
-
-          fs.mkdirSync(BLOBS_DIR, { recursive: true });
-          fs.writeFileSync(getBlobPath(sha256), mf.buffer);
-
-          const directSummary = `تم رفع الملف مباشرة إلى مجلد «${targetFolder}» كما هو دون مراجعة آلية.`;
-          const directReason = `اختار المستخدم مجلد «${targetFolder}» يدوياً وحفظ الملف باسمه كما رُفع.`;
-
-          const newRecord: OrganizedFileRecord = {
-            id: `file-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
-            originalName,
-            finalName,
-            folderName: targetFolder,
-            sizeBytes: mf.size,
-            mimeType,
-            sha256,
-            namingStatus: 'kept_original_name',
-            summary: directSummary,
-            classificationReason: directReason,
-            addedAt: now,
-            batchId,
-          };
-
-          state.files.push(newRecord);
-          batchReport.push({
-            originalName,
-            status: 'kept_original_name',
-            finalName: newRecord.finalName,
-            folderName: newRecord.folderName,
-            matchedDuplicateName: null,
-            summary: newRecord.summary,
-            reason: newRecord.classificationReason,
-            fileId: newRecord.id,
-            sizeBytes: newRecord.sizeBytes,
-          });
-          continue;
-        }
-
-        // 1. Exact SHA-256 duplicate check against existing organized files
-        const exactMatch = state.files.find((f) => f.sha256 === sha256);
-        if (exactMatch) {
-          const reason = `تطابق كامل في البصمة الرقمية (SHA-256) والمحتوى مع الملف الموجود «${exactMatch.finalName}» في مجلد «${exactMatch.folderName}»، لذا تم حذفه تلقائياً منعاً للتكرار.`;
-          state.deletedDuplicates.unshift({
-            id: `dup-${Date.now()}-${i}`,
-            originalName,
-            sizeBytes: mf.size,
-            sha256,
-            matchedFileId: exactMatch.id,
-            matchedFileName: exactMatch.finalName,
-            matchedFolderName: exactMatch.folderName,
-            duplicateType: 'exact_hash',
-            reason,
-            detectedAt: now,
-            batchId,
-          });
-          batchReport.push({
-            originalName,
-            status: 'deleted_duplicate',
-            finalName: null,
-            folderName: null,
-            matchedDuplicateName: exactMatch.finalName,
-            summary: 'ملف مطابق تماماً لملف موجود مسبقاً.',
-            reason,
-            fileId: null,
-            sizeBytes: mf.size,
-          });
-          continue;
-        }
-
-        // 2. Full content review with Gemini
-        const meaningless = isMeaninglessFileName(originalName);
-        const aiResult = await analyzeSingleFileWithGemini(ai!, {
+        const item = await processSingleUploadedFile({
+          state,
+          sourceBuffer: mf.buffer,
           originalName,
-          mimeType,
-          ext,
-          buffer: mf.buffer,
-          meaninglessName: meaningless,
-          folders: state.folders,
-          existingFiles: state.files,
-        });
-
-        // 3. Content-based duplicate check flagged by Gemini
-        if (aiResult.duplicateOfExistingFileId) {
-          const semanticMatch = state.files.find((f) => f.id === aiResult.duplicateOfExistingFileId);
-          if (semanticMatch) {
-            const reason =
-              aiResult.duplicateReason ||
-              `تطابق محتوى الملف بعد المراجعة الكاملة مع الملف «${semanticMatch.finalName}» في مجلد «${semanticMatch.folderName}»، لذا تم حذفه منعاً للتكرار.`;
-            state.deletedDuplicates.unshift({
-              id: `dup-${Date.now()}-${i}`,
-              originalName,
-              sizeBytes: mf.size,
-              sha256,
-              matchedFileId: semanticMatch.id,
-              matchedFileName: semanticMatch.finalName,
-              matchedFolderName: semanticMatch.folderName,
-              duplicateType: 'content_duplicate',
-              reason,
-              detectedAt: now,
-              batchId,
-            });
-            batchReport.push({
-              originalName,
-              status: 'deleted_duplicate',
-              finalName: null,
-              folderName: null,
-              matchedDuplicateName: semanticMatch.finalName,
-              summary: aiResult.summary,
-              reason,
-              fileId: null,
-              sizeBytes: mf.size,
-            });
-            continue;
-          }
-        }
-
-        // 4. Determine folder (match existing folders or proposed new folder)
-        let targetFolder = sanitizeFileName(aiResult.targetFolderName);
-        const existingFolderMatch = state.folders.find(
-          (f) => f.trim().toLowerCase() === targetFolder.toLowerCase()
-        );
-        if (existingFolderMatch) {
-          targetFolder = existingFolderMatch;
-        } else if (aiResult.shouldCreateNewFolder && aiResult.newFolderName.trim()) {
-          targetFolder = sanitizeFileName(aiResult.newFolderName);
-          if (!state.folders.includes(targetFolder)) {
-            state.folders.push(targetFolder);
-          }
-        } else {
-          targetFolder = state.folders[0] || 'المنهج التربوي';
-        }
-
-        // 5. Honor naming rule: keep meaningful names unchanged, rename unnamed/numeric/symbolic files
-        const namingStatus: 'renamed_after_review' | 'kept_original_name' = meaningless
-          ? 'renamed_after_review'
-          : 'kept_original_name';
-
-        const baseName = meaningless
-          ? ensureExtension(aiResult.suggestedArabicName, ext)
-          : ensureExtension(originalName, ext);
-
-        const finalName = deduplicateTargetFileName(baseName, targetFolder, state.files);
-
-        // Save blob to disk
-        fs.mkdirSync(BLOBS_DIR, { recursive: true });
-        fs.writeFileSync(getBlobPath(sha256), mf.buffer);
-
-        const newRecord: OrganizedFileRecord = {
-          id: `file-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
-          originalName,
-          finalName,
-          folderName: targetFolder,
+          providedMimeType: mf.mimetype,
           sizeBytes: mf.size,
-          mimeType,
           sha256,
-          namingStatus,
-          summary: aiResult.summary,
-          classificationReason: aiResult.classificationReason,
-          addedAt: now,
+          chosenFolder,
           batchId,
-        };
-
-        state.files.push(newRecord);
-        batchReport.push({
-          originalName,
-          status: namingStatus,
-          finalName: newRecord.finalName,
-          folderName: newRecord.folderName,
-          matchedDuplicateName: null,
-          summary: newRecord.summary,
-          reason: newRecord.classificationReason,
-          fileId: newRecord.id,
-          sizeBytes: newRecord.sizeBytes,
+          index: i,
+          ai,
         });
+        batchReport.push(item);
       }
 
       state.lastBatchReport = batchReport;
@@ -1927,6 +2278,34 @@ async function startServer() {
       res.status(500).json({ error: 'تعذر إنشاء الأرشيف المضغوط الكامل.' });
     }
   });
+
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (!req.path.startsWith('/api/')) {
+        next(err);
+        return;
+      }
+      if (err instanceof multer.MulterError) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({ error: 'حجم الملف يتجاوز الحد المسموح به للطلب الواحد.' });
+          return;
+        }
+        if (err.code === 'LIMIT_FILE_COUNT') {
+          res.status(400).json({ error: 'تم تجاوز الحد الأقصى لعدد الملفات في الطلب الواحد.' });
+          return;
+        }
+        res.status(400).json({ error: `تعذر استقبال الملف المرفوع (${err.message}).` });
+        return;
+      }
+      const message = err instanceof Error ? err.message : 'حدث خطأ غير متوقع في الخادم.';
+      res.status(500).json({ error: message });
+    }
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
