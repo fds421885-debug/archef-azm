@@ -67,23 +67,43 @@ export default function App() {
 
   useEffect(() => {
     let mounted = true;
-    fetchWorkspace()
-      .then((data) => {
-        if (mounted) {
-          setWorkspace(data);
-          setErrorMessage(null);
-        }
-      })
-      .catch((err) => {
-        if (mounted) {
-          setErrorMessage(err instanceof Error ? err.message : 'تعذر تحميل مساحة العمل.');
-        }
-      })
-      .finally(() => {
-        if (mounted) setIsLoading(false);
-      });
+    const syncWorkspace = (initial = false) => {
+      fetchWorkspace()
+        .then((data) => {
+          if (mounted) {
+            setWorkspace(data);
+            setErrorMessage(null);
+          }
+        })
+        .catch((err) => {
+          if (mounted && initial) {
+            setErrorMessage(err instanceof Error ? err.message : 'تعذر تحميل مساحة العمل.');
+          }
+        })
+        .finally(() => {
+          if (mounted && initial) setIsLoading(false);
+        });
+    };
+
+    syncWorkspace(true);
+
+    const handleFocus = () => syncWorkspace(false);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') syncWorkspace(false);
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        syncWorkspace(false);
+      }
+    }, 10000);
+
     return () => {
       mounted = false;
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(intervalId);
     };
   }, []);
 

@@ -623,7 +623,7 @@ function applyBatch3Migration(state: WorkspaceState): WorkspaceState {
     state.appliedBatches = [];
   }
   if (state.appliedBatches.includes('batch-3')) {
-    return state;
+    return applyBatch4Migration(state);
   }
 
   const assetsDir = path.resolve(__dirname, 'public/assets/aistudio');
@@ -788,6 +788,159 @@ function applyBatch3Migration(state: WorkspaceState): WorkspaceState {
   }
   state.appliedBatches.push('batch-3');
   saveState(state);
+  return applyBatch4Migration(state);
+}
+
+function applyBatch4Migration(state: WorkspaceState): WorkspaceState {
+  if (!Array.isArray(state.appliedBatches)) {
+    state.appliedBatches = [];
+  }
+  if (state.appliedBatches.includes('batch-4')) {
+    return state;
+  }
+
+  const assetsDir = path.resolve(__dirname, 'public/assets/aistudio');
+  const writeFolder = 'المنهج التعليمي (كتابة)';
+  const readFolder = 'المنهج التعليمي (قراءة)';
+  const faithFolder = 'المنهج الإيماني';
+  const quranFolder = 'المنهج القرءاني';
+
+  for (const requiredFolder of [writeFolder, readFolder, faithFolder, quranFolder]) {
+    if (!state.folders.includes(requiredFolder)) {
+      state.folders.push(requiredFolder);
+    }
+  }
+
+  fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
+  fs.mkdirSync(BLOBS_DIR, { recursive: true });
+
+  const now = new Date().toISOString();
+  const batchId = 'batch-4';
+  const batch4Report: BatchReportItem[] = [];
+
+  interface Batch4FileSpec {
+    id: string;
+    diskName: string;
+    originalName: string;
+    finalName: string;
+    folderName: string;
+    namingStatus: 'renamed_after_review' | 'kept_original_name';
+    summary: string;
+    classificationReason: string;
+  }
+
+  const batch4Files: Batch4FileSpec[] = [
+    {
+      id: 'file-batch4-1',
+      diskName: '3__1__09f15d02.pdf',
+      originalName: '3 (1).pdf',
+      finalName: 'التبيان في التمهيد لنور البيان (اقرأ واكتب) - الجزء الأول (أ) - رياض الأطفال.pdf',
+      folderName: writeFolder,
+      namingStatus: 'renamed_after_review',
+      summary:
+        'كتاب تأسيسي ملون من 72 صفحة بعنوان «التبيان في التمهيد لنور البيان — سلسلة اقرأ واكتب — الجزء الأول (أ) — مرحلة رياض الأطفال» (الطبعة الحادية عشرة 1446هـ، تأليف أبو عبد الرحمن عبد الرؤوف شاكر محمد الجنيدي، تصريح وزارة التعليم رقم 4401026361): يبدأ بتمهيد «مسك القلم» وتمرير الخطوط المستقيمة والمنكسرة والمقوسة والدائرية والحلزونية، ثم يتناول الوحدة الأولى «الحروف بأسمائها» من الألف إلى الياء عبر الكتابة المنقطة المتدرجة والتلوين والتوصيل وتحديد الحرف دون حركات.',
+      classificationReason:
+        'يركز هذا الجزء على التمهيد لمسك القلم وتخطيط الخطوط والكتابة المنقطة للحروف الهجائية بأسمائها وتلوينها قبل تعلم الحركات، لذا وُضع في مجلد «المنهج التعليمي (كتابة)» وسُمّي بعنوانه الكامل ورقم الجزء والمرحلة بعد مراجعة صفحاته الـ 72.',
+    },
+    {
+      id: 'file-batch4-2',
+      diskName: '4__1__459f8253.pdf',
+      originalName: '4 (1).pdf',
+      finalName: 'التبيان في التمهيد لنور البيان (اقرأ واكتب) - الجزء الأول (ب) - رياض الأطفال.pdf',
+      folderName: readFolder,
+      namingStatus: 'renamed_after_review',
+      summary:
+        'كتاب تأسيسي ملون من 76 صفحة بعنوان «التبيان في التمهيد لنور البيان — سلسلة اقرأ واكتب — الجزء الأول (ب) — مرحلة رياض الأطفال» (الطبعة الحادية عشرة 1446هـ، تأليف أبو عبد الرحمن عبد الرؤوف شاكر محمد الجنيدي، تصريح وزارة التعليم رقم 4401026361): يستكمل الجزء الأول (أ) في ثلاث وحدات: الوحدة الثانية (الحروف المفتوحة)، الوحدة الثالثة (الحروف المكسورة)، الوحدة الرابعة (الحروف المضمومة)، متدرجاً من قراءة الحرف بالحركة إلى قراءة الكلمات الثلاثية والجمل القصيرة مع تدريبات التحليل والتركيب والكتابة المنقطة.',
+      classificationReason:
+        'يمثل مرحلة التدرج في قراءة الحروف بالحركات الثلاث (الفتح والكسر والضم) وتهجئة الكلمات والجمل القصيرة وفق منهج التبيان لنور البيان مع تدريبات كتابية مصاحبة، لذا صُنّف في مجلد «المنهج التعليمي (قراءة)» وسُمّي بدقة بعد مراجعته بالكامل.',
+    },
+    {
+      id: 'file-batch4-3',
+      diskName: '2__1__e890e12e.pdf',
+      originalName: '2 (1).pdf',
+      finalName: 'التبيان في التمهيد لنور البيان (اقرأ واكتب) - الجزء الثاني - الصفوف الأولية.pdf',
+      folderName: readFolder,
+      namingStatus: 'renamed_after_review',
+      summary:
+        'كتاب تعليمي ملون من 93 صفحة بعنوان «التبيان في التمهيد لنور البيان — سلسلة اقرأ واكتب — الجزء الثاني — مرحلة الصفوف الأولية» (الطبعة الحادية عشرة 1446هـ، تأليف أبو عبد الرحمن عبد الرؤوف شاكر محمد الجنيدي، تصريح وزارة التعليم رقم 4501200339): يغطي 5 وحدات رئيسية في القراءة والإملاء هي: المدود الثلاثة، السكون وهمزة الوصل واللام القمرية، التنوين، الشدة، واللام الشمسية والتاء المربوطة والمفتوحة والهاء وواو الجماعة والإملاء، مع شواهد وتدريبات القراءة والنسخ.',
+      classificationReason:
+        'يتناول قواعد القراءة والتهجي التأسيسي للصفوف الأولية (المدود والسكون والتنوين والشدة واللام الشمسية والقمرية والتاءات والإملاء)، لذا وُضع في مجلد «المنهج التعليمي (قراءة)» وسُمّي باسم الكتاب ورقم الجزء والمرحلة بعد مراجعة صفحاته الـ 93.',
+    },
+    {
+      id: 'file-batch4-4',
+      diskName: '6______________________________baa76ebc.pdf',
+      originalName: '6ما لا يسع أطفال المسلمين جهله.pdf',
+      finalName: '6ما لا يسع أطفال المسلمين جهله.pdf',
+      folderName: faithFolder,
+      namingStatus: 'kept_original_name',
+      summary:
+        'كتاب تعليمي مصور من 211 صفحة بعنوان «ما لا يسع أطفال المسلمين جهله» (الطبعة المنقحة والمزيدة، تأليف يزن الغانم) بأسلوب السؤال والجواب والأنشطة التربوية للأطفال، يغطي العقيدة الإسلامية (الأصول الثلاثة والتوحيد والإيمان والشرك)، والفقه (الطهارة والوضوء والصلاة والصيام والزكاة والحج)، والسيرة النبوية، وتفسير قصار السور، والأحاديث النبوية، والآداب والأخلاق الإسلامية، والأدعية والأذكار اليومية، ومنوعات معرفية.',
+      classificationReason:
+        'اسم الملف الحالي واضح ومعبّر عن الكتاب لذا بقي كما هو تنفيذاً لقاعدة الإبقاء على الملفات المسماة، وقد صُنّف في مجلد «المنهج الإيماني» لشموله التأسيس في العقيدة والعبادات والسيرة والأذكار والآداب للطفل المسلم.',
+    },
+    {
+      id: 'file-batch4-5',
+      diskName: '7__1446__ca777541.pdf',
+      originalName: '7  1446 .pdf',
+      finalName: 'تقرير إنجازات حلقات براعم عزم لتعليم القراءة بالقرآن حتى 1446-1-7هـ.pdf',
+      folderName: quranFolder,
+      namingStatus: 'renamed_after_review',
+      summary:
+        'تقرير متابعة أسبوعي مجدول من صفحة واحدة لحلقات «براعم عزم» في تعليم القراءة بالقرآن حتى يوم السبت 1446/1/7هـ، يقارن بين 4 حلقات هي: الأبطال (أ/ توفيق: 12 طالباً)، الأذكياء (أ/ محمد: 6 طلاب)، الفرسان (أ/ إبراهيم: 7 طلاب)، والمبدعون (أ/ حسام: 9 طلاب) بإجمالي 34 طالباً عبر 20 بند تقييم تشمل الحضور والانقطاع وتحفة الأطفال ونور البيان والتبيان والتهجي والأذكار والعقيدة والفقه والحديث والقصص وولي الأمر والأنشطة (وهو إصدار أسبوعي أقدم ومستقل عن تقرير 1446/1/15هـ ذي الـ 3 صفحات).',
+      classificationReason:
+        'تقرير إنجازات قرآنية لحلقات براعم عزم حتى 1446/1/7هـ (مختلف في التاريخ والبيانات وعدد الصفحات عن تقرير 1446/1/15هـ)، لذا أُدرج في مجلد «المنهج القرءاني» وسُمّي باسم واضح بعد مراجعته.',
+    },
+  ];
+
+  for (const spec of batch4Files) {
+    const srcPath = path.join(assetsDir, spec.diskName);
+    if (!fs.existsSync(srcPath)) continue;
+
+    const buf = fs.readFileSync(srcPath);
+    const sha256 = computeSha256(buf);
+    fs.writeFileSync(getBlobPath(sha256), buf);
+
+    const existing = state.files.find((f) => f.sha256 === sha256 || f.id === spec.id);
+    if (!existing) {
+      const targetFinalName =
+        spec.namingStatus === 'kept_original_name'
+          ? deduplicateTargetFileName(spec.originalName, spec.folderName, state.files)
+          : deduplicateTargetFileName(spec.finalName, spec.folderName, state.files);
+
+      const record: OrganizedFileRecord = {
+        id: spec.id,
+        originalName: spec.originalName,
+        finalName: targetFinalName,
+        folderName: spec.folderName,
+        sizeBytes: buf.length,
+        mimeType: 'application/pdf',
+        sha256,
+        namingStatus: spec.namingStatus,
+        summary: spec.summary,
+        classificationReason: spec.classificationReason,
+        addedAt: now,
+        batchId,
+      };
+      state.files.push(record);
+      batch4Report.push({
+        originalName: record.originalName,
+        status: spec.namingStatus,
+        finalName: record.finalName,
+        folderName: record.folderName,
+        matchedDuplicateName: null,
+        summary: record.summary,
+        reason: record.classificationReason,
+        fileId: record.id,
+        sizeBytes: record.sizeBytes,
+      });
+    }
+  }
+
+  if (batch4Report.length > 0) {
+    state.lastBatchReport = batch4Report;
+  }
+  state.appliedBatches.push('batch-4');
+  saveState(state);
   return state;
 }
 
@@ -805,7 +958,7 @@ function loadState(): WorkspaceState {
     if (!Array.isArray(parsed.deletedDuplicates)) parsed.deletedDuplicates = [];
     if (!Array.isArray(parsed.lastBatchReport)) parsed.lastBatchReport = [];
     if (!Array.isArray(parsed.appliedBatches)) parsed.appliedBatches = ['batch-initial-5'];
-    return applyBatch3Migration(applyBatch2Migration(parsed));
+    return applyBatch4Migration(applyBatch3Migration(applyBatch2Migration(parsed)));
   } catch {
     return seedInitialWorkspace();
   }
@@ -1087,6 +1240,7 @@ async function startServer() {
   });
 
   app.get('/api/workspace', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const state = loadState();
     res.json(state);
   });

@@ -17,7 +17,7 @@ async function handleJsonResponse<T>(res: Response): Promise<T> {
 }
 
 export async function fetchWorkspace(): Promise<WorkspaceSnapshot> {
-  const res = await fetch('/api/workspace');
+  const res = await fetch('/api/workspace', { cache: 'no-store' });
   return handleJsonResponse<WorkspaceSnapshot>(res);
 }
 
