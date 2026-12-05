@@ -14,6 +14,7 @@ import {
   Loader2,
   Pencil,
   Search,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
@@ -26,10 +27,11 @@ import {
   getAllFoldersZipDownloadUrl,
   getFileDownloadUrl,
   getFolderZipDownloadUrl,
+  runSmartAudit,
   updateOrganizedFile,
   uploadAndOrganizeFiles,
 } from './services/organizerApi';
-import { OrganizedFile, WorkspaceSnapshot } from './types/organizer';
+import { OrganizedFile, SmartAuditReport, WorkspaceSnapshot } from './types/organizer';
 
 type ActiveTab = 'files' | 'report' | 'duplicates';
 
@@ -67,6 +69,8 @@ export default function App() {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [expandedSummaryId, setExpandedSummaryId] = useState<string | null>(null);
   const [previewFileId, setPreviewFileId] = useState<string | null>(null);
+  const [isAuditing, setIsAuditing] = useState(false);
+  const [auditReport, setAuditReport] = useState<SmartAuditReport | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -236,6 +240,21 @@ export default function App() {
       setConfirmDeleteId(null);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'تعذر حذف الملف.');
+    }
+  };
+
+  const handleSmartAudit = async () => {
+    if (isAuditing) return;
+    setIsAuditing(true);
+    setErrorMessage(null);
+    try {
+      const result = await runSmartAudit();
+      setWorkspace(result.workspace);
+      setAuditReport(result.audit);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'تعذر تنفيذ الفحص الذكي للملفات.');
+    } finally {
+      setIsAuditing(false);
     }
   };
 
@@ -415,8 +434,28 @@ export default function App() {
             })}
           </div>
 
-          <div className="mt-auto pt-4 border-t border-slate-200 text-xs text-slate-500 leading-relaxed">
-            تبقى قائمة المجلدات محفوظة تلقائياً، ويتم تصنيف أي ملفات ترفعها لاحقاً ضمنها أو اقتراح مجلد جديد عند الحاجة فقط.
+          <div className="mt-auto pt-4 border-t border-slate-200 flex flex-col gap-3">
+            <button
+              type="button"
+              onClick={handleSmartAudit}
+              disabled={isAuditing}
+              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors disabled:opacity-60 cursor-pointer"
+            >
+              {isAuditing ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>جاري الفحص الذكي...</span>
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>فحص ذكي لحفظ الملفات</span>
+                </>
+              )}
+            </button>
+            <p className="text-xs text-slate-500 leading-relaxed">
+              تبقى قائمة المجلدات والملفات محفوظة داخل ملفات التطبيق تلقائياً، ويمكنك تشغيل الفحص الذكي للتحقق من حفظ كل الملفات.
+            </p>
           </div>
         </aside>
 
@@ -430,6 +469,30 @@ export default function App() {
                 type="button"
                 onClick={() => setErrorMessage(null)}
                 className="text-red-600 hover:text-red-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Smart Audit Result Banner */}
+          {auditReport && (
+            <div className="flex items-center justify-between gap-4 px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900">
+              <div className="flex items-center gap-2 leading-relaxed">
+                <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>
+                  نتيجة الفحص الذكي: تم التحقق من حفظ{' '}
+                  <strong className="font-mono tabular-nums">{auditReport.verifiedCount}</strong> من أصل{' '}
+                  <strong className="font-mono tabular-nums">{auditReport.totalFiles}</strong> ملف داخل ملفات التطبيق
+                  {auditReport.repairedCount > 0 && `، وتمت استعادة وحفظ ${auditReport.repairedCount} ملف`}
+                  {auditReport.importedCount > 0 && `، وتم ضم وحفظ ${auditReport.importedCount} ملف جديد من المشروع`}
+                  {auditReport.missingCount > 0 && ` (تعذر العثور على ${auditReport.missingCount} ملف)`}.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAuditReport(null)}
+                className="text-emerald-700 hover:text-emerald-950 cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>

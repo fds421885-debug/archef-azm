@@ -91,6 +91,16 @@ interface AIFileAnalysis {
   duplicateReason: string;
 }
 
+interface SmartAuditReport {
+  verifiedCount: number;
+  repairedCount: number;
+  importedCount: number;
+  cleanedOrphanBlobs: number;
+  missingCount: number;
+  totalFiles: number;
+  scannedAt: string;
+}
+
 function getGenAIClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -992,6 +1002,171 @@ function loadState(): WorkspaceState {
   }
 }
 
+function walkFilesRecursively(dirPath: string): string[] {
+  if (!fs.existsSync(dirPath)) return [];
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    if (
+      entry.name === '.DS_Store' ||
+      entry.name.toLowerCase() === 'thumbs.db' ||
+      entry.name.startsWith('._')
+    ) {
+      continue;
+    }
+    const fullPath = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkFilesRecursively(fullPath));
+    } else if (entry.isFile()) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function runSmartStorageAudit(state: WorkspaceState): {
+  state: WorkspaceState;
+  audit: SmartAuditReport;
+} {
+  fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
+  fs.mkdirSync(BLOBS_DIR, { recursive: true });
+
+  const assetsRoot = path.resolve(__dirname, 'public/assets');
+  const incomingRoot = path.resolve(__dirname, 'storage/incoming');
+  const candidateDiskFiles = [
+    ...walkFilesRecursively(assetsRoot),
+    ...walkFilesRecursively(incomingRoot),
+  ];
+
+  const diskByHash = new Map<string, { fullPath: string; relToIncoming: string | null; buffer: Buffer }>();
+  for (const fullPath of candidateDiskFiles) {
+    try {
+      const buffer = fs.readFileSync(fullPath);
+      const sha256 = computeSha256(buffer);
+      if (!diskByHash.has(sha256)) {
+        const relToIncoming = fullPath.startsWith(incomingRoot + path.sep)
+          ? path.relative(incomingRoot, fullPath)
+          : null;
+        diskByHash.set(sha256, { fullPath, relToIncoming, buffer });
+      }
+    } catch {
+      // Ignore unreadable files
+    }
+  }
+
+  let verifiedCount = 0;
+  let repairedCount = 0;
+  let importedCount = 0;
+  let cleanedOrphanBlobs = 0;
+  let missingCount = 0;
+  let stateChanged = false;
+
+  // 1. Verify every organized file's blob exists inside storage/blobs/
+  for (const file of state.files) {
+    const blobPath = getBlobPath(file.sha256);
+    if (fs.existsSync(blobPath)) {
+      verifiedCount += 1;
+      continue;
+    }
+
+    const diskMatch = diskByHash.get(file.sha256);
+    const legacyBlobPath = path.join(LEGACY_WORKSPACE_DIR, 'blobs', file.sha256);
+    if (diskMatch) {
+      fs.writeFileSync(blobPath, diskMatch.buffer);
+      repairedCount += 1;
+      verifiedCount += 1;
+    } else if (fs.existsSync(legacyBlobPath)) {
+      fs.copyFileSync(legacyBlobPath, blobPath);
+      repairedCount += 1;
+      verifiedCount += 1;
+    } else {
+      missingCount += 1;
+    }
+  }
+
+  // 2. Import any untracked non-duplicate project asset files directly into storage
+  const knownFileHashes = new Set(state.files.map((f) => f.sha256));
+  const knownDupHashes = new Set(state.deletedDuplicates.map((d) => d.sha256));
+  const now = new Date().toISOString();
+
+  for (const [sha256, info] of diskByHash.entries()) {
+    if (knownFileHashes.has(sha256) || knownDupHashes.has(sha256)) {
+      continue;
+    }
+
+    const rawBaseName = path.basename(info.fullPath);
+    const cleanName = sanitizeFileName(rawBaseName) || 'ملف_مشروع';
+    const { ext } = splitExtension(cleanName);
+    let targetFolder = state.folders[0] || 'المنهج التربوي';
+
+    if (info.relToIncoming) {
+      const firstSegment = info.relToIncoming.split(path.sep)[0];
+      if (firstSegment && firstSegment !== rawBaseName) {
+        targetFolder = sanitizeFileName(firstSegment) || targetFolder;
+        if (!state.folders.includes(targetFolder)) {
+          state.folders.push(targetFolder);
+        }
+      }
+    }
+
+    const finalName = deduplicateTargetFileName(
+      ensureExtension(cleanName, ext),
+      targetFolder,
+      state.files
+    );
+
+    fs.writeFileSync(getBlobPath(sha256), info.buffer);
+    const record: OrganizedFileRecord = {
+      id: `file-audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      originalName: rawBaseName,
+      finalName,
+      folderName: targetFolder,
+      sizeBytes: info.buffer.length,
+      mimeType: inferMimeType(finalName, 'application/octet-stream'),
+      sha256,
+      namingStatus: 'kept_original_name',
+      summary: 'تم اكتشاف الملف أثناء الفحص الذكي لملفات المشروع وحفظه مباشرة داخل التطبيق.',
+      classificationReason: `تم تضمين الملف تلقائياً عبر الفحص الذكي داخل مجلد «${targetFolder}».`,
+      addedAt: now,
+      batchId: 'smart-audit',
+    };
+
+    state.files.push(record);
+    knownFileHashes.add(sha256);
+    importedCount += 1;
+    verifiedCount += 1;
+    stateChanged = true;
+  }
+
+  // 3. Remove orphan blobs in storage/blobs/ not referenced by active files
+  const activeHashes = new Set(state.files.map((f) => f.sha256));
+  if (fs.existsSync(BLOBS_DIR)) {
+    for (const entry of fs.readdirSync(BLOBS_DIR)) {
+      const fullBlobPath = path.join(BLOBS_DIR, entry);
+      if (fs.statSync(fullBlobPath).isFile() && !activeHashes.has(entry)) {
+        fs.unlinkSync(fullBlobPath);
+        cleanedOrphanBlobs += 1;
+      }
+    }
+  }
+
+  if (stateChanged || repairedCount > 0) {
+    saveState(state);
+  }
+
+  return {
+    state,
+    audit: {
+      verifiedCount,
+      repairedCount,
+      importedCount,
+      cleanedOrphanBlobs,
+      missingCount,
+      totalFiles: state.files.length,
+      scannedAt: now,
+    },
+  };
+}
+
 async function extractOfficeXmlText(buffer: Buffer): Promise<string | null> {
   try {
     const zip = await JSZip.loadAsync(buffer);
@@ -1262,8 +1437,8 @@ async function analyzeSingleFileWithGemini(
 }
 
 async function startServer() {
-  // Ensure initial workspace & 5 attached files are seeded on startup
-  loadState();
+  // Ensure initial workspace is seeded and all project files are audited & saved inside storage/
+  runSmartStorageAudit(loadState());
 
   const app = express();
   app.use(express.json({ limit: '10mb' }));
@@ -1284,6 +1459,11 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-store');
     const state = loadState();
     res.json(state);
+  });
+
+  app.post('/api/smart-audit', (_req, res) => {
+    const { state, audit } = runSmartStorageAudit(loadState());
+    res.json({ workspace: state, audit });
   });
 
   app.post('/api/folders', (req, res) => {

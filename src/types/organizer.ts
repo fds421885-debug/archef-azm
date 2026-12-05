@@ -47,3 +47,18 @@ export interface WorkspaceSnapshot {
   deletedDuplicates: DeletedDuplicateEntry[];
   lastBatchReport: BatchReportItem[];
 }
+
+export interface SmartAuditReport {
+  verifiedCount: number;
+  repairedCount: number;
+  importedCount: number;
+  cleanedOrphanBlobs: number;
+  missingCount: number;
+  totalFiles: number;
+  scannedAt: string;
+}
+
+export interface SmartAuditResponse {
+  workspace: WorkspaceSnapshot;
+  audit: SmartAuditReport;
+}

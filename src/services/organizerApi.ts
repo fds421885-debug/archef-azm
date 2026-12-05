@@ -1,4 +1,4 @@
-import { WorkspaceSnapshot } from '../types/organizer';
+import { SmartAuditResponse, WorkspaceSnapshot } from '../types/organizer';
 
 async function handleJsonResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -91,4 +91,11 @@ export function getFolderZipDownloadUrl(folderName: string): string {
 
 export function getAllFoldersZipDownloadUrl(): string {
   return '/api/download/all';
+}
+
+export async function runSmartAudit(): Promise<SmartAuditResponse> {
+  const res = await fetch('/api/smart-audit', {
+    method: 'POST',
+  });
+  return handleJsonResponse<SmartAuditResponse>(res);
 }
