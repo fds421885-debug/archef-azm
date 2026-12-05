@@ -10,6 +10,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  FolderUp,
   Loader2,
   Pencil,
   Search,
@@ -49,9 +50,11 @@ export default function App() {
 
   // Upload state
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [uploadTargetFolder, setUploadTargetFolder] = useState<string>('AUTO');
   const [isProcessingBatch, setIsProcessingBatch] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
 
   // Add folder state
   const [newFolderName, setNewFolderName] = useState('');
@@ -147,7 +150,9 @@ export default function App() {
   );
 
   const handleFilesSelected = (incoming: FileList | File[]) => {
-    const list = Array.from(incoming);
+    const list = Array.from(incoming).filter(
+      (f) => f.name !== '.DS_Store' && f.name.toLowerCase() !== 'thumbs.db' && !f.name.startsWith('._')
+    );
     if (list.length === 0) return;
     setPendingFiles((prev) => [...prev, ...list]);
     setErrorMessage(null);
@@ -162,12 +167,17 @@ export default function App() {
     setIsProcessingBatch(true);
     setErrorMessage(null);
     try {
-      const updated = await uploadAndOrganizeFiles(pendingFiles);
+      const updated = await uploadAndOrganizeFiles(pendingFiles, uploadTargetFolder);
       setWorkspace(updated);
       setPendingFiles([]);
-      setActiveTab('report');
+      if (uploadTargetFolder !== 'AUTO') {
+        setSelectedFolder(uploadTargetFolder);
+        setActiveTab('files');
+      } else {
+        setActiveTab('report');
+      }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'تعذر تحليل الملفات المرفوعة.');
+      setErrorMessage(err instanceof Error ? err.message : 'تعذر رفع الملفات المحددة.');
     } finally {
       setIsProcessingBatch(false);
     }
@@ -438,9 +448,26 @@ export default function App() {
                 </p>
               </div>
 
-              <div className="flex items-center gap-3 shrink-0">
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                 <input
                   ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files) {
+                      handleFilesSelected(e.target.files);
+                      e.target.value = '';
+                    }
+                  }}
+                />
+                <input
+                  ref={(el) => {
+                    folderInputRef.current = el;
+                    if (el) {
+                      el.webkitdirectory = true;
+                    }
+                  }}
                   type="file"
                   multiple
                   className="hidden"
@@ -454,10 +481,18 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Upload className="w-4 h-4" />
                   <span>اختيار ملفات</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => folderInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <FolderUp className="w-4 h-4" />
+                  <span>اختيار مجلد من الجهاز</span>
                 </button>
                 {pendingFiles.length > 0 && (
                   <button
@@ -469,15 +504,53 @@ export default function App() {
                     {isProcessingBatch ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>جاري المراجعة الكاملة...</span>
+                        <span>
+                          {uploadTargetFolder === 'AUTO'
+                            ? 'جاري المراجعة الكاملة...'
+                            : 'جاري الرفع والحفظ...'}
+                        </span>
                       </>
                     ) : (
-                      <span>بدء المراجعة والتنظيم ({pendingFiles.length})</span>
+                      <span>
+                        {uploadTargetFolder === 'AUTO'
+                          ? `بدء المراجعة والتنظيم (${pendingFiles.length})`
+                          : `رفع مباشر إلى «${uploadTargetFolder}» (${pendingFiles.length})`}
+                      </span>
                     )}
                   </button>
                 )}
               </div>
             </div>
+
+            {workspace && (
+              <div className="mb-3 flex flex-wrap items-center gap-2.5 text-xs">
+                <label htmlFor="upload-target-folder" className="font-medium text-slate-700">
+                  مجلد الحفظ المستهدف:
+                </label>
+                <select
+                  id="upload-target-folder"
+                  value={uploadTargetFolder}
+                  onChange={(e) => setUploadTargetFolder(e.target.value)}
+                  className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
+                >
+                  <option value="AUTO">تصنيف ومراجعة تلقائية حسب المحتوى</option>
+                  {workspace.folders.map((folder) => (
+                    <option key={folder} value={folder}>
+                      رفع مباشر إلى: {folder} (بدون مراجعة)
+                    </option>
+                  ))}
+                </select>
+                {selectedFolder !== 'ALL' && uploadTargetFolder !== selectedFolder && (
+                  <button
+                    type="button"
+                    onClick={() => setUploadTargetFolder(selectedFolder)}
+                    className="text-xs font-medium text-blue-600 hover:text-blue-800 cursor-pointer"
+                  >
+                    اختيار المجلد المفتوح («{selectedFolder}»)
+                  </button>
+                )}
+              </div>
+            )}
 
             <div
               onDragOver={(e) => {

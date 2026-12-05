@@ -21,10 +21,16 @@ export async function fetchWorkspace(): Promise<WorkspaceSnapshot> {
   return handleJsonResponse<WorkspaceSnapshot>(res);
 }
 
-export async function uploadAndOrganizeFiles(files: File[]): Promise<WorkspaceSnapshot> {
+export async function uploadAndOrganizeFiles(
+  files: File[],
+  targetFolder?: string
+): Promise<WorkspaceSnapshot> {
   const formData = new FormData();
   const originalNames = files.map((f) => f.name);
   formData.append('originalNames', JSON.stringify(originalNames));
+  if (targetFolder && targetFolder !== 'AUTO') {
+    formData.append('targetFolder', targetFolder);
+  }
   for (const file of files) {
     formData.append('files', file, file.name);
   }

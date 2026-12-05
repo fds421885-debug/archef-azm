@@ -26,9 +26,10 @@ const DEFAULT_FOLDERS: string[] = [
   'المنهج القصصي',
 ];
 
-const WORKSPACE_DIR = path.join(os.tmpdir(), 'curriculum-organizer-workspace-v1');
+const WORKSPACE_DIR = path.resolve(__dirname, 'storage');
 const BLOBS_DIR = path.join(WORKSPACE_DIR, 'blobs');
 const STATE_FILE = path.join(WORKSPACE_DIR, 'state.json');
+const LEGACY_WORKSPACE_DIR = path.join(os.tmpdir(), 'curriculum-organizer-workspace-v1');
 
 interface OrganizedFileRecord {
   id: string;
@@ -944,9 +945,36 @@ function applyBatch4Migration(state: WorkspaceState): WorkspaceState {
   return state;
 }
 
+function migrateLegacyWorkspaceIfPresent(): boolean {
+  const legacyStateFile = path.join(LEGACY_WORKSPACE_DIR, 'state.json');
+  const legacyBlobsDir = path.join(LEGACY_WORKSPACE_DIR, 'blobs');
+  if (!fs.existsSync(legacyStateFile)) {
+    return false;
+  }
+  try {
+    fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
+    fs.mkdirSync(BLOBS_DIR, { recursive: true });
+    if (fs.existsSync(legacyBlobsDir)) {
+      for (const entry of fs.readdirSync(legacyBlobsDir)) {
+        const src = path.join(legacyBlobsDir, entry);
+        const dest = path.join(BLOBS_DIR, entry);
+        if (fs.statSync(src).isFile() && !fs.existsSync(dest)) {
+          fs.copyFileSync(src, dest);
+        }
+      }
+    }
+    fs.copyFileSync(legacyStateFile, STATE_FILE);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function loadState(): WorkspaceState {
   if (!fs.existsSync(STATE_FILE)) {
-    return seedInitialWorkspace();
+    if (!migrateLegacyWorkspaceIfPresent()) {
+      return seedInitialWorkspace();
+    }
   }
   try {
     const raw = fs.readFileSync(STATE_FILE, 'utf8');
@@ -1010,11 +1038,20 @@ function inferMimeType(fileName: string, providedMime: string): string {
   if (ext === 'png') return 'image/png';
   if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
   if (ext === 'webp') return 'image/webp';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'svg') return 'image/svg+xml';
+  if (ext === 'mp4') return 'video/mp4';
+  if (ext === 'webm') return 'video/webm';
+  if (ext === 'mp3') return 'audio/mpeg';
+  if (ext === 'wav') return 'audio/wav';
   if (ext === 'txt') return 'text/plain';
   if (ext === 'md') return 'text/markdown';
   if (ext === 'csv') return 'text/csv';
   if (ext === 'json') return 'application/json';
   if (ext === 'html' || ext === 'htm') return 'text/html';
+  if (ext === 'docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (ext === 'pptx') return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  if (ext === 'xlsx') return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   return providedMime || 'application/octet-stream';
 }
 
@@ -1046,9 +1083,10 @@ async function analyzeSingleFileWithGemini(
     meaninglessName: boolean;
     folders: string[];
     existingFiles: OrganizedFileRecord[];
+    chosenFolder?: string;
   }
 ): Promise<AIFileAnalysis> {
-  const { originalName, mimeType, ext, buffer, meaninglessName, folders, existingFiles } = params;
+  const { originalName, mimeType, ext, buffer, meaninglessName, folders, existingFiles, chosenFolder } = params;
 
   const parts: Array<
     | { text: string }
@@ -1067,13 +1105,16 @@ async function analyzeSingleFileWithGemini(
       summary: f.summary,
     }));
 
+    const folderInstruction = chosenFolder
+      ? `3. اختار المستخدم رفع هذا الملف مباشرة داخل مجلد: ${JSON.stringify(chosenFolder)}. التزم بهذا المجلد في targetFolderName واجعل shouldCreateNewFolder=false.`
+      : `3. المجلدات الحالية المتاحة: ${JSON.stringify(folders)}\n4. اختر المجلد الأنسب من المجلدات الحالية فقط متى ما كان مناسباً. إذا لم يناسب أي مجلد من القائمة الحالية مطلقاً، يمكنك اقتراح مجلد جديد عبر shouldCreateNewFolder=true.`;
+
     const promptText = [
       'أنت أمين مكتبة ومستشار مناهج تعليمية وتربوية متخصص.',
       'راجع كامل محتوى هذا الملف بدقة متناهية (لا تتجاهل أي جزء منه) ثم نفّذ التالي:',
       `1. الاسم الحالي للملف المرفوع: ${JSON.stringify(originalName)}`,
       `2. هل الاسم الحالي غير دال (أرقام/رموز/بدون اسم)؟ ${meaninglessName ? 'نعم، يجب اقتراح اسم عربي دقيق وشامل يعبر عن محتوى الملف الكامل.' : 'لا، اسمه الحالي واضح ومفهوم لذا أبقِ على نفس الاسم كما هو مع مراجعة المحتوى للتصنيف.'}`,
-      `3. المجلدات الحالية المتاحة: ${JSON.stringify(folders)}`,
-      '4. اختر المجلد الأنسب من المجلدات الحالية فقط متى ما كان مناسباً. إذا لم يناسب أي مجلد من القائمة الحالية مطلقاً، يمكنك اقتراح مجلد جديد عبر shouldCreateNewFolder=true.',
+      folderInstruction,
       `5. تحقق من التكرار والمشابهة التامة في المحتوى: قارن محتوى هذا الملف مع قائمة الملفات الموجودة بالفعل أدناه. إذا كان هذا الملف هو نفس المستند أو نسخة مكررة مطابقة في المحتوى لملف موجود (حتى لو اختلف التنسيق أو العنوان)، ضع معرف الملف المطابق في duplicateOfExistingFileId واشرح السبب في duplicateReason، وإلا اجعل duplicateOfExistingFileId يساوي null.`,
       `الملفات الموجودة حالياً في الأرشيف:\n${JSON.stringify(existingCatalog, null, 2)}`,
     ].join('\n');
@@ -1306,8 +1347,14 @@ async function startServer() {
       res.status(404).json({ error: 'الملف غير موجود.' });
       return;
     }
-    state.files.splice(index, 1);
+    const [removed] = state.files.splice(index, 1);
     state.lastBatchReport = state.lastBatchReport.filter((item) => item.fileId !== req.params.id);
+    if (removed && !state.files.some((f) => f.sha256 === removed.sha256)) {
+      const blobPath = getBlobPath(removed.sha256);
+      if (fs.existsSync(blobPath)) {
+        fs.unlinkSync(blobPath);
+      }
+    }
     saveState(state);
     res.json(state);
   });
@@ -1332,8 +1379,15 @@ async function startServer() {
         }
       }
 
-      const ai = getGenAIClient();
+      const rawChosenFolder =
+        typeof req.body?.targetFolder === 'string' ? sanitizeFileName(req.body.targetFolder) : '';
+      const chosenFolder = rawChosenFolder && rawChosenFolder !== 'AUTO' ? rawChosenFolder : undefined;
+
       const state = loadState();
+      if (chosenFolder && !state.folders.includes(chosenFolder)) {
+        state.folders.push(chosenFolder);
+      }
+      const ai = chosenFolder ? null : getGenAIClient();
       const batchId = `batch-${Date.now()}`;
       const batchReport: BatchReportItem[] = [];
       const now = new Date().toISOString();
@@ -1344,6 +1398,51 @@ async function startServer() {
         const { ext } = splitExtension(originalName);
         const mimeType = inferMimeType(originalName, mf.mimetype);
         const sha256 = computeSha256(mf.buffer);
+
+        // If the user explicitly chose a folder, upload directly as-is without AI review
+        if (chosenFolder) {
+          const matchedExisting = state.folders.find(
+            (f) => f.trim().toLowerCase() === chosenFolder.toLowerCase()
+          );
+          const targetFolder = matchedExisting || chosenFolder;
+          const baseName = ensureExtension(originalName, ext);
+          const finalName = deduplicateTargetFileName(baseName, targetFolder, state.files);
+
+          fs.mkdirSync(BLOBS_DIR, { recursive: true });
+          fs.writeFileSync(getBlobPath(sha256), mf.buffer);
+
+          const directSummary = `تم رفع الملف مباشرة إلى مجلد «${targetFolder}» كما هو دون مراجعة آلية.`;
+          const directReason = `اختار المستخدم مجلد «${targetFolder}» يدوياً وحفظ الملف باسمه كما رُفع.`;
+
+          const newRecord: OrganizedFileRecord = {
+            id: `file-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+            originalName,
+            finalName,
+            folderName: targetFolder,
+            sizeBytes: mf.size,
+            mimeType,
+            sha256,
+            namingStatus: 'kept_original_name',
+            summary: directSummary,
+            classificationReason: directReason,
+            addedAt: now,
+            batchId,
+          };
+
+          state.files.push(newRecord);
+          batchReport.push({
+            originalName,
+            status: 'kept_original_name',
+            finalName: newRecord.finalName,
+            folderName: newRecord.folderName,
+            matchedDuplicateName: null,
+            summary: newRecord.summary,
+            reason: newRecord.classificationReason,
+            fileId: newRecord.id,
+            sizeBytes: newRecord.sizeBytes,
+          });
+          continue;
+        }
 
         // 1. Exact SHA-256 duplicate check against existing organized files
         const exactMatch = state.files.find((f) => f.sha256 === sha256);
@@ -1378,7 +1477,7 @@ async function startServer() {
 
         // 2. Full content review with Gemini
         const meaningless = isMeaninglessFileName(originalName);
-        const aiResult = await analyzeSingleFileWithGemini(ai, {
+        const aiResult = await analyzeSingleFileWithGemini(ai!, {
           originalName,
           mimeType,
           ext,
@@ -1423,7 +1522,7 @@ async function startServer() {
           }
         }
 
-        // 4. Determine folder (match existing folders or add proposed new folder)
+        // 4. Determine folder (match existing folders or proposed new folder)
         let targetFolder = sanitizeFileName(aiResult.targetFolderName);
         const existingFolderMatch = state.folders.find(
           (f) => f.trim().toLowerCase() === targetFolder.toLowerCase()
@@ -1652,7 +1751,7 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

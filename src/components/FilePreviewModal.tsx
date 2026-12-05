@@ -1,4 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   ChevronLeft,
   ChevronRight,
@@ -8,6 +10,8 @@ import {
   Folder,
   Loader2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   fetchFilePreviewText,
@@ -15,6 +19,8 @@ import {
   getFilePreviewUrl,
 } from '../services/organizerApi';
 import { OrganizedFile } from '../types/organizer';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 interface FilePreviewModalProps {
   file: OrganizedFile;
@@ -36,6 +42,261 @@ function formatBytes(bytes: number): string {
   if (kb < 1024) return `${kb.toFixed(1)} KB`;
   return `${(kb / 1024).toFixed(2)} MB`;
 }
+
+interface PdfCanvasViewerProps {
+  previewUrl: string;
+  downloadUrl: string;
+  fileName: string;
+}
+
+const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
+  previewUrl,
+  downloadUrl,
+  fileName,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [numPages, setNumPages] = useState(0);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [scale, setScale] = useState(1.25);
+  const [loadingDoc, setLoadingDoc] = useState(true);
+  const [renderingPage, setRenderingPage] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+    let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
+    const controller = new AbortController();
+
+    setLoadingDoc(true);
+    setPdfError(null);
+    setPdfDoc(null);
+    setNumPages(0);
+    setCurrentPage(1);
+
+    (async () => {
+      try {
+        const res = await fetch(previewUrl, { signal: controller.signal });
+        if (!res.ok) {
+          throw new Error('تعذر تحميل ملف PDF للمعاينة.');
+        }
+        const buffer = await res.arrayBuffer();
+        if (cancelled) return;
+
+        loadingTask = pdfjsLib.getDocument({
+          data: new Uint8Array(buffer),
+        });
+        loadedDoc = await loadingTask.promise;
+        if (cancelled) {
+          await loadingTask.destroy();
+          return;
+        }
+        setPdfDoc(loadedDoc);
+        setNumPages(loadedDoc.numPages);
+      } catch (err) {
+        if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
+        setPdfError(err instanceof Error ? err.message : 'تعذر عرض ملف PDF.');
+      } finally {
+        if (!cancelled) {
+          setLoadingDoc(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (loadedDoc) {
+        loadedDoc.cleanup().catch(() => {});
+      }
+      if (loadingTask) {
+        loadingTask.destroy().catch(() => {});
+      }
+    };
+  }, [previewUrl]);
+
+  useEffect(() => {
+    if (!pdfDoc || !canvasRef.current) return;
+
+    let cancelled = false;
+    let renderTask: pdfjsLib.RenderTask | null = null;
+    setRenderingPage(true);
+
+    (async () => {
+      try {
+        const page = await pdfDoc.getPage(currentPage);
+        if (cancelled || !canvasRef.current) return;
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const viewport = page.getViewport({ scale });
+        const canvas = canvasRef.current;
+        const context = canvas.getContext('2d');
+        if (!context) return;
+
+        canvas.width = Math.floor(viewport.width * dpr);
+        canvas.height = Math.floor(viewport.height * dpr);
+        canvas.style.width = `${Math.floor(viewport.width)}px`;
+        canvas.style.height = `${Math.floor(viewport.height)}px`;
+
+        context.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        renderTask = page.render({
+          canvasContext: context,
+          canvas,
+          viewport,
+        });
+        await renderTask.promise;
+
+        if (!cancelled && containerRef.current) {
+          containerRef.current.scrollTop = 0;
+        }
+      } catch (err) {
+        if (
+          !cancelled &&
+          !(err instanceof Error && err.name === 'RenderingCancelledException')
+        ) {
+          setPdfError('تعذر رسم هذه الصفحة من ملف PDF.');
+        }
+      } finally {
+        if (!cancelled) {
+          setRenderingPage(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (renderTask) {
+        renderTask.cancel();
+      }
+    };
+  }, [pdfDoc, currentPage, scale]);
+
+  if (loadingDoc) {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center gap-3 text-sm text-slate-600">
+        <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+        <span>جاري تجهيز صفحات الملف للمعاينة...</span>
+      </div>
+    );
+  }
+
+  if (pdfError) {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-4 bg-white">
+        <FileText className="w-10 h-10 text-slate-400" />
+        <p className="text-sm text-red-700">{pdfError}</p>
+        <div className="flex items-center gap-3">
+          <a
+            href={previewUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+          >
+            <ExternalLink className="w-4 h-4" />
+            <span>فتح في تبويب جديد</span>
+          </a>
+          <a
+            href={downloadUrl}
+            download={fileName}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700"
+          >
+            <Download className="w-4 h-4" />
+            <span>تنزيل الملف</span>
+          </a>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col">
+      {/* PDF Controls Bar */}
+      <div className="px-4 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0 text-xs">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={currentPage <= 1}
+            onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+          >
+            <ChevronRight className="w-3.5 h-3.5" />
+            <span>السابقة</span>
+          </button>
+
+          <div className="flex items-center gap-1.5 text-slate-700">
+            <span>صفحة</span>
+            <input
+              type="number"
+              min={1}
+              max={numPages}
+              value={currentPage}
+              onChange={(e) => {
+                const val = Number(e.target.value);
+                if (Number.isFinite(val) && val >= 1 && val <= numPages) {
+                  setCurrentPage(val);
+                }
+              }}
+              aria-label="رقم الصفحة"
+              className="w-14 px-2 py-1 text-center font-mono tabular-nums border border-slate-300 rounded-md bg-white focus:outline-none focus:border-blue-600"
+            />
+            <span className="font-mono tabular-nums text-slate-500">من {numPages}</span>
+          </div>
+
+          <button
+            type="button"
+            disabled={currentPage >= numPages}
+            onClick={() => setCurrentPage((p) => Math.min(numPages, p + 1))}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+          >
+            <span>التالية</span>
+            <ChevronLeft className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={scale <= 0.6}
+            onClick={() => setScale((s) => Math.max(0.6, Number((s - 0.2).toFixed(2))))}
+            title="تصغير"
+            className="p-1.5 rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <span className="w-12 text-center font-mono tabular-nums text-slate-700">
+            {Math.round(scale * 100)}%
+          </span>
+          <button
+            type="button"
+            disabled={scale >= 2.6}
+            onClick={() => setScale((s) => Math.min(2.6, Number((s + 0.2).toFixed(2))))}
+            title="تكبير"
+            className="p-1.5 rounded-md border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+          {renderingPage && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 mr-1" />}
+        </div>
+      </div>
+
+      {/* Scrollable Canvas Stage */}
+      <div
+        ref={containerRef}
+        className="flex-1 min-h-0 overflow-auto p-4 sm:p-6 flex justify-center items-start bg-slate-200/70"
+      >
+        <canvas
+          ref={canvasRef}
+          className="bg-white shadow-md border border-slate-300 rounded-sm"
+        />
+      </div>
+    </div>
+  );
+};
 
 export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   file,
@@ -246,11 +507,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         {/* Preview Body */}
         <div className="flex-1 min-h-0 bg-slate-100 flex flex-col">
           {isPdf ? (
-            <iframe
+            <PdfCanvasViewer
               key={file.id}
-              title={file.finalName}
-              src={previewUrl}
-              className="w-full h-full border-0 bg-white"
+              previewUrl={previewUrl}
+              downloadUrl={downloadUrl}
+              fileName={file.finalName}
             />
           ) : isImage ? (
             <div className="flex-1 overflow-auto flex items-center justify-center p-6">
